@@ -8,8 +8,8 @@ v0.9.0 增加了一个插件级的 Skydive-style runtime。它把桌面截图和
 computer_session_start(windowId, area)
   -> sessionId, frameId, snapshotId, image
 
-computer_session_frame(sessionId)
-  -> newest frameId, snapshotId, image
+computer_session_frame(sessionId, includeStats?)
+  -> newest frameId, snapshotId, image, optional stats
 
 computer_session_action(sessionId, frameId, actions[])
   -> ordered action results + next frame
@@ -27,12 +27,15 @@ computer_session_stop(sessionId)
 - 会话空闲 30 秒后自动停止采集、释放名额并撤销当前快照。读取帧和执行动作会续期，后台刷新不会续期。主动停止和卸载也会取消正在进行的采集。
 - `computer_session_action` 与旧 `niri_input` 一样受 `readOnly` 和 snapshot 校验保护。
 
-## 后台刷新与帧有效性（v0.11.2）
+## 后台刷新与帧有效性（v0.12.0）
 
-`FrameStream` 默认在每次采集完成后等待 500 毫秒再刷新。实时采集、普通桌面工具和官方 CUA 共用串行队列。队列繁忙时跳过本轮刷新并计入 `droppedFrames`。执行动作批次期间暂停定时刷新，批次结束后恢复。
+`FrameStream` 初始刷新间隔为 500 毫秒。默认配置下连续 3 次、6 次刷新画面不变，间隔分别延长至 1 秒、2 秒。画面变动或操作完成后，下一次间隔缩短到 250 毫秒。`liveAdaptiveRefresh: false` 固定使用初始间隔。实际帧率还取决于采集和排队耗时。
+
+实时采集、普通桌面工具和官方 CUA 共用串行队列。队列忙时跳过本轮刷新并计入 `droppedFrames`。执行动作批次期间暂停定时刷新，批次结束后恢复。
 
 | 情况 | 调用方看到的结果 |
 | --- | --- |
+| 跳过刷新或帧龄达到 `liveMaxFrameAgeMs`（默认 1500 毫秒） | 读帧或提交动作时同步复查。若内容或窗口改变，保留新帧并拒绝旧动作。若复查出错，撤销旧快照。 |
 | 后台刷新时图像和窗口指纹均未变化，原快照仍有效 | 保留 `frameId`，更新 `snapshotId` 和 `capturedAt`。相同 PNG 字节可复用本会话上一张附件，仍会重新采集和校验窗口。 |
 | 图像、窗口身份、焦点或几何变化，或快照被其他操作消耗 | 旧帧不能继续操作。通过 `computer_session_frame` 取得当前帧。 |
 | 采集失败或输入可能只完成一部分 | 撤销旧快照。读取帧会报告错误，下一次采集成功后返回新帧号。 |
@@ -41,6 +44,18 @@ computer_session_stop(sessionId)
 `frameId` 供 `computer_session_action` 使用。一次性 `snapshotId` 在每次刷新时都会更换。多屏缩放及旋转继续由 `frameFor` 和 `mapPoint` 将存储图片上的像素映射到显示器逻辑坐标。
 
 默认最多同时保留 8 个会话，每个 Agent 最多 4 个。每个 Agent 每分钟最多启动 10 个会话、完成 120 个动作批次。
+
+## 性能统计
+
+在 `computer_session_frame` 请求中传入 `includeStats: true`。返回的 `data.stats` 只属于当前 Agent。省略时沿用原有结果结构。
+
+| 字段 | 含义 |
+| --- | --- |
+| `frames`、`droppedFrames`、`actions` | 成功采集数、繁忙跳过的定时刷新数和已派发的动作数 |
+| `frameAgeMs`、`lastCaptureMs` | 最新帧从采集开始到读帧的时间、最近一次成功采集的耗时，单位为毫秒 |
+| `queueWaitMs`、`intervalMs` | 本次读帧等候队列的时间和当前刷新间隔，单位为毫秒 |
+| `attachmentSaves` | 本会话向附件库提交图像的次数，复用旧附件时不计入 |
+| `transport.capture`、`transport.inventory` | 最近一次成功采集的图像路径和状态查询路径，例如 `screencopy` 和 `ipc` |
 
 ## 当前范围
 

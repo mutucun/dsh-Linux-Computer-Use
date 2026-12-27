@@ -24,6 +24,9 @@ type SemanticTarget = { id: number; pid: number; title: string; fingerprint?: st
 /** Private to one live stream. Never serialized into tool results. */
 export interface LiveCapture {
   grantId?: string
+  transport?: { capture: string; inventory: string }
+  attachmentSaves: number
+  fresh(): boolean
   last?: {
     fingerprint: string
     digest: string
@@ -33,7 +36,7 @@ export interface LiveCapture {
   }
 }
 type Snapshot = { owner: object | undefined; expires: number } & (
-  | { kind: 'image'; image: ImageAttachmentRef; frame: Frame }
+  | { kind: 'image'; image: Pick<ImageAttachmentRef, 'width' | 'height'>; frame: Frame; live?: LiveCapture }
   | { kind: 'tree'; nodes: z.infer<typeof AccessibleNode>[]; target: SemanticTarget }
 )
 
@@ -100,13 +103,15 @@ export class DesktopBackend {
     // Only the immutable image reference is reused, never an input capability.
     const digest = live ? createHash('sha256').update(data).digest('hex') : undefined
     const cached = live?.last
-    const image = cached && cached.digest === digest && cached.fingerprint === frame.fingerprint && cached.valid()
-      ? cached.image : await this.attachments.saveImage({ data, mediaType: 'image/png', name: 'niri-window.png' })
+    const reuse = cached && cached.digest === digest && cached.fingerprint === frame.fingerprint && cached.valid()
+    const image = reuse ? cached.image : await this.attachments.saveImage({ data, mediaType: 'image/png', name: 'niri-window.png' })
     signal.throwIfAborted()
     cached?.release()
     const expires = Date.now() + this.config.snapshotTtlMs
-    const snapshotId = this.remember({ kind: 'image', owner, frame, image, expires })
+    const snapshotId = this.remember({ kind: 'image', owner, frame, image, expires, ...(live ? { live } : {}) })
     if (live && digest !== undefined) {
+      live.transport = this.desktop.transport?.() ?? { capture: this.desktop.name, inventory: this.desktop.name }
+      if (!reuse) live.attachmentSaves++
       if (frame.window.sessionId) live.grantId = frame.window.sessionId
       live.last = { fingerprint: frame.fingerprint, digest, image,
         valid: () => this.snapshots.has(snapshotId) && expires > Date.now(),
@@ -116,14 +121,27 @@ export class DesktopBackend {
   }
 
   /** Capture raw PNG bytes for the official CUA native protocol. */
-  async nativeCapture(windowId: number, signal: AbortSignal, area: 'window' | 'output' = 'window') {
-    const frame = frameFor(await this.state(signal), windowId, area)
+  async nativeCapture(windowId: number, signal: AbortSignal, area: 'window' | 'output' = 'window', observed?: DesktopState) {
+    signal.throwIfAborted()
+    const frame = frameFor(observed ?? await this.state(signal), windowId, area)
     const data = await this.desktop.capture(frame, signal)
     if (frameFor(await this.state(signal), windowId, area).fingerprint !== frame.fingerprint) {
       throw new Error('Window changed during capture; capture again')
     }
     if (data.byteLength > this.config.maxImageBytes) throw new Error('Screenshot exceeds maxImageBytes')
     return { data, frame }
+  }
+
+  /** CUA has already mapped the model image to window units. Its internal
+   * one-shot guard needs fresh geometry, without persisting another attachment. */
+  async captureForInput(windowId: number, owner: object, signal: AbortSignal, observed: DesktopState) {
+    this.writable()
+    await this.desktop.prepareCapture?.(windowId, 'window', owner, signal)
+    const { frame } = await this.nativeCapture(windowId, signal, 'window', observed)
+    signal.throwIfAborted()
+    const { width, height } = frame
+    const snapshotId = this.remember({ kind: 'image', owner, frame, image: { width, height }, expires: Date.now() + this.config.snapshotTtlMs })
+    return { snapshotId, width, height }
   }
 
   /** Use niri's semantic API instead of simulated desktop shortcuts.
@@ -155,6 +173,7 @@ export class DesktopBackend {
     this.writable()
     const snapshot = await this.current(id, owner, signal)
     if (snapshot.kind !== 'image') throw new Error('Input requires a screenshot snapshotId')
+    if (snapshot.live && !snapshot.live.fresh()) throw new Error('Live frame expired during validation; request a fresh frame')
     const { targetKind, is_focused } = snapshot.frame.window
     const sharedOutput = this.config.allowedAppIds.length === 0 && snapshot.frame.area === 'output' && (
       (targetKind === 'portal' && this.desktop.name === 'portal') ||

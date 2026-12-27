@@ -1,4 +1,4 @@
-/** Wayland desktop: grim capture, wlr virtual pointer and a virtual keyboard via wtype. */
+/** Wayland desktop with native frame transport and a grim compatibility path. */
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -9,6 +9,9 @@ import type { Helper } from '../helper.ts'
 import type { Desktop, PointerEvent } from '../desktop.ts'
 import type { DesktopState, Frame } from '../state.ts'
 import type { WindowLayer, WindowRequest } from '../windows.ts'
+import { CaptureUnavailable, type ScreencopyWorker } from './screencopy.ts'
+
+type Worker = Pick<ScreencopyWorker, 'capture' | 'close'>
 
 const Probe = z.object({
   protocols: z.record(z.string(), z.number().int()),
@@ -20,11 +23,17 @@ const Probe = z.object({
 export class WaylandDesktop implements Desktop {
   readonly name: string
   private protocols: Record<string, number> = {}
+  private worker?: Worker
+  private idle?: NodeJS.Timeout
+  private closing = Promise.resolve()
+  private retryAt = 0
+  private lastCapture = 'none'
   constructor(
     private readonly commands: Commands,
     private readonly config: Config,
     private readonly helper: Helper,
     private readonly windows: WindowLayer,
+    private readonly connect?: () => Worker,
   ) {
     this.name = windows.name
   }
@@ -44,12 +53,55 @@ export class WaylandDesktop implements Desktop {
     return this.windows.state(signal)
   }
 
+  transport() { return { capture: this.lastCapture, inventory: this.windows.stateTransport ?? this.name } }
+
+  private release() {
+    clearTimeout(this.idle)
+    if (this.worker) {
+      this.closing = this.worker.close()
+      delete this.worker
+    }
+    return this.closing
+  }
+
+  async dispose() { this.windows.dispose?.(); await this.release() }
+
   windowAction(request: WindowRequest, signal: AbortSignal): Promise<void> {
     return this.windows.action(request, signal)
   }
 
   async capture(frame: Frame, signal: AbortSignal): Promise<Buffer> {
     if (!this.protocols.zwlr_screencopy_manager_v1) throw new Error('No zwlr_screencopy_manager_v1. Select compositor: portal for ScreenCast.')
+    const mode = this.config.waylandCapture
+    // Both layouts preserve the buffer axes. The encoder corrects the row order.
+    const supported = (frame.transform === 'Normal' || frame.transform === 'Flipped180')
+      && [frame.x, frame.y, frame.width, frame.height, frame.outputWidth, frame.outputHeight].every(Number.isSafeInteger)
+    if (mode === 'screencopy' && !this.connect) throw new Error('Native screencopy worker is unavailable')
+    if (mode === 'screencopy' && !supported) {
+      throw new Error(`Unsupported native screencopy geometry (${frame.transform}, ${frame.outputWidth}x${frame.outputHeight}, scale ${frame.scale})`)
+    }
+    if (supported && this.connect && (mode === 'screencopy' || (mode === 'auto' && this.config.grimCommand === 'grim' && Date.now() >= this.retryAt))) {
+      clearTimeout(this.idle)
+      await this.closing
+      signal.throwIfAborted()
+      try {
+        this.worker ??= this.connect()
+        const png = await this.worker.capture(frame, signal)
+        signal.throwIfAborted()
+        this.lastCapture = 'screencopy'
+        this.idle = setTimeout(() => {
+          // Keep the rejected close for the next capture/disposal to report.
+          void this.release().catch(() => { this.retryAt = Date.now() + 30_000 })
+        }, 30_000)
+        this.idle.unref()
+        return png
+      } catch (error) {
+        await this.release()
+        signal.throwIfAborted()
+        if (mode !== 'auto' || !(error instanceof CaptureUnavailable)) throw error
+        this.retryAt = Date.now() + 30_000
+      }
+    }
     const root = await mkdtemp(join(tmpdir(), 'dsh-niri-capture-'))
     try {
       const path = join(root, 'window.png')
@@ -58,7 +110,9 @@ export class WaylandDesktop implements Desktop {
         : ['-g', `${frame.outputX + frame.x},${frame.outputY + frame.y} ${frame.width}x${frame.height}`]
       await this.commands.run([this.config.grimCommand, '-s', '1', ...extent, path], signal)
       if ((await stat(path)).size > this.config.maxImageBytes) throw new Error('Screenshot exceeds maxImageBytes')
-      return await readFile(path)
+      const bytes = await readFile(path, { signal })
+      this.lastCapture = 'grim'
+      return bytes
     } finally {
       await rm(root, { recursive: true, force: true })
     }

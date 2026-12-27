@@ -2,6 +2,7 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import ComputerUse from '@deepseek-ai/dsh-computer-use'
@@ -13,6 +14,9 @@ import { executeTool } from './execute.ts'
 import { z } from 'zod'
 import * as Provider from '../src/index.ts'
 import { fakeDesktop } from './fake-desktop.ts'
+import { ScreencopyWorker } from '../src/desktops/screencopy.ts'
+import { WaylandDesktop } from '../src/desktops/wayland.ts'
+import { frameFor, type DesktopState } from '../src/state.ts'
 
 const resources: { ctx: Context; root: string }[] = []
 afterEach(async () => {
@@ -163,4 +167,172 @@ it('never reopens a revoked portal from a live refresh', async () => {
   await f.successful('computer_session_stop', { sessionId })
   const log = await readFile(join(f.root, 'portal.jsonl'), 'utf8')
   expect(log.match(/"operation":"open"/g)).toHaveLength(1)
+})
+
+it('keeps one managed native helper across captures and releases it on unload', async () => {
+  const f = await setup({ waylandCapture: 'screencopy' })
+  f.state.windows[0]!.layout.window_size = [1, 1]
+  await f.save()
+  await f.provider.await()
+  const first = await f.snapshot()
+  const result = await f.successful('computer_session_start', { windowId: 7, area: 'window' })
+  const { data } = z.object({ data: z.object({ sessionId: z.string(), snapshotId: z.string() }) }).parse(result.value)
+  expect(data.snapshotId).not.toBe(first)
+  const frame = await f.successful('computer_session_frame', { sessionId: data.sessionId, includeStats: true })
+  expect(frame.value).toMatchObject({ data: { stats: { transport: { capture: 'screencopy', inventory: 'cli' } } } })
+  await f.successful('computer_session_stop', { sessionId: data.sessionId })
+  const records = (await readFile(join(f.root, 'native.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+  expect(records.length).toBeGreaterThanOrEqual(2)
+  expect(new Set(records.map(r => r.pid)).size).toBe(1)
+  expect(records[0].request).toEqual({ output: 'test', area: 'window', x: 0, y: 0, width: 1, height: 1,
+    outputWidth: 100, outputHeight: 100, scale: 1, maxBytes: 16_777_216 })
+  await f.provider.dispose()
+  expect(() => process.kill(records[0].pid, 0)).toThrow()
+})
+
+function nativeFixture(mode: 'auto' | 'screencopy' | 'grim' = 'auto') {
+  const state: DesktopState = { windows: [{ id: 7, title: 'fixture', app_id: 'fixture', pid: 42, workspace_id: null,
+    output: 'test', is_focused: true, layout: { tile_pos_in_workspace_view: [0, 0], window_offset_in_tile: [0, 0], window_size: [1, 1] } }],
+  outputs: { test: { logical: { x: 0, y: 0, width: 100, height: 100, scale: 1, transform: 'Normal' } } }, workspaces: [] }
+  const stdin = new PassThrough(); const stdout = new PassThrough()
+  const terminate = vi.fn(); const pipe = vi.fn(() => ({ stdin, stdout, terminate, done: new Promise<void>(() => {}), waitForExit: async () => true }))
+  const run = vi.fn(async (args: string[]) => { await writeFile(args.at(-1)!, 'fallback'); return '' })
+  const helper = vi.fn(async () => ({ protocols: { zwlr_screencopy_manager_v1: 3 }, outputs: ['test'], accessibility: false }))
+  const windows = { name: 'niri', state: async () => state, initialize: async () => {}, action: async () => {} }
+  const desktop = new WaylandDesktop({ run }, Provider.Config({ waylandCapture: mode }), helper, windows,
+    () => new ScreencopyWorker({ pipe } as any, 'fixture', 1024))
+  return { desktop, stdin, stdout, terminate, run, pipe, helper, frame: frameFor(state, 7) }
+}
+
+it.each([['{"error":"identity"}', 'identity'], ['{"error":"limit"}', 'maxImageBytes'], ['{"bytes":1025}', 'maxImageBytes'],
+  ['{"bytes":-2}', 'length'], ['x'.repeat(257), 'header length'], ['bad', 'frame header'], ['{"bytes":45}\n' + '0'.repeat(45), 'PNG']])(
+  'rejects invalid worker data (%#) without fallback', async (message, pattern) => {
+    const { desktop, stdin, stdout, run, terminate, frame } = nativeFixture()
+    const signal = AbortSignal.timeout(2_000)
+    await desktop.initialize(signal)
+    stdin.once('data', () => {
+      stdout.write(message!.slice(0, 2))
+      stdout.write(message!.slice(2) + (message!.includes('\n') ? '' : '\n'))
+    })
+    await expect(desktop.capture(frame, signal)).rejects.toThrow(pattern)
+    expect(run).not.toHaveBeenCalled()
+    expect(terminate).toHaveBeenCalledOnce()
+    await desktop.dispose()
+  })
+
+it('falls back only in auto mode, rechecks compositor identity and avoids a respawn loop', async () => {
+  const signal = AbortSignal.timeout(2_000)
+  for (const mode of ['auto', 'grim', 'screencopy'] as const) {
+    const { desktop, stdin, stdout, run, pipe, helper, frame } = nativeFixture(mode)
+    await desktop.initialize(signal)
+    stdin.once('data', () => stdout.write('{"error":"unsupported"}\n'))
+    if (mode === 'screencopy') {
+      await expect(desktop.capture(frame, signal)).rejects.toThrow('unsupported')
+      expect(run).not.toHaveBeenCalled()
+    } else {
+      for (let i = 0; i < 2; i++) expect((await desktop.capture(frame, signal)).toString()).toBe('fallback')
+      expect(run).toHaveBeenCalledTimes(2)
+      expect(helper).toHaveBeenCalledTimes(3)
+      expect(desktop.transport().capture).toBe('grim')
+    }
+    expect(pipe).toHaveBeenCalledTimes(mode === 'grim' ? 0 : 1)
+    await desktop.dispose()
+  }
+})
+
+it('terminates a pending worker on abort and never retries the capture', async () => {
+  const { desktop, stdin, run, terminate, frame } = nativeFixture()
+  const controller = new AbortController()
+  await desktop.initialize(controller.signal)
+  stdin.once('data', () => controller.abort(new Error('cancelled')))
+  await expect(desktop.capture(frame, controller.signal)).rejects.toThrow('cancelled')
+  expect(terminate).toHaveBeenCalledOnce()
+  expect(run).not.toHaveBeenCalled()
+  await desktop.dispose()
+})
+
+it('rejects partial binary frames without retrying a different capture backend', async () => {
+  const { desktop, stdin, stdout, run, frame } = nativeFixture()
+  const signal = AbortSignal.timeout(2_000)
+  await desktop.initialize(signal)
+  stdin.once('data', () => stdout.end('{"bytes":80}\ntruncated'))
+  await expect(desktop.capture(frame, signal)).rejects.toThrow('Truncated')
+  expect(run).not.toHaveBeenCalled()
+  await desktop.dispose()
+})
+
+it.each(['screencopy', 'auto'] as const)('keeps winit Flipped180 regions in logical coordinates with %s capture', async mode => {
+  const { desktop, stdin, stdout, pipe, run } = nativeFixture(mode)
+  const signal = AbortSignal.timeout(2_000)
+  const state: DesktopState = {
+    windows: [{ id: 2, title: 'fixture', app_id: 'fixture', pid: 42, workspace_id: null, output: 'winit', is_focused: true,
+      layout: { tile_pos_in_workspace_view: [17, 13], window_offset_in_tile: [2, 3], window_size: [934, 1019] } }],
+    outputs: { winit: { logical: { x: -1920, y: 0, width: 1920, height: 1053, scale: 1, transform: 'Flipped180' } } },
+    workspaces: [],
+  }
+  const requests: object[] = []
+  stdin.on('data', chunk => {
+    const request = JSON.parse(chunk.toString())
+    requests.push(request)
+    stdout.write(frameReply(request.width, request.height))
+  })
+  try {
+    await desktop.initialize(signal)
+    for (const area of ['window', 'output'] as const) {
+      await desktop.capture(frameFor(state, 2, area), signal)
+      expect(desktop.transport().capture).toBe('screencopy')
+    }
+    expect(requests).toMatchObject([
+      { output: 'winit', transform: 'Flipped180', area: 'window', x: 19, y: 16, width: 934, height: 1019 },
+      { output: 'winit', transform: 'Flipped180', area: 'output', x: 0, y: 0, width: 1920, height: 1053 },
+    ])
+    expect(pipe).toHaveBeenCalledOnce()
+    expect(run).not.toHaveBeenCalled()
+  } finally { await desktop.dispose() }
+})
+
+it('routes rotated and nonintegral output geometries through grim only in auto mode', async () => {
+  const signal = AbortSignal.timeout(2_000)
+  for (const mode of ['auto', 'screencopy'] as const) {
+    const { desktop, pipe, frame } = nativeFixture(mode)
+    await desktop.initialize(signal)
+    for (const patch of [{ transform: '90' as const }, { outputWidth: 100.5 }]) {
+      const capture = desktop.capture({ ...frame, ...patch }, signal)
+      if (mode === 'auto') expect((await capture).toString()).toBe('fallback')
+      else await expect(capture).rejects.toThrow('geometry')
+    }
+    expect(pipe).not.toHaveBeenCalled()
+    await desktop.dispose()
+  }
+})
+
+/** Minimal framing fixture. The separate Python wire test uses real PNG encoding. */
+function frameReply(width: number, height: number) {
+  const payload = Buffer.alloc(60)
+  Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').copy(payload)
+  payload.writeUInt32BE(width, 16)
+  payload.writeUInt32BE(height, 20)
+  Buffer.from('0000000049454e44ae426082', 'hex').copy(payload, 48)
+  return Buffer.concat([Buffer.from('{"bytes":60}\n'), payload])
+}
+
+it('closes the idle capture worker and lazily opens a new one', async () => {
+  vi.useFakeTimers()
+  const signal = new AbortController().signal
+  const { desktop, frame, pipe, stdin, stdout } = nativeFixture()
+  try {
+    await desktop.initialize(signal)
+    stdin.once('data', () => stdout.write(frameReply(1, 1)))
+    await desktop.capture(frame, signal)
+    expect(stdin.writableEnded).toBe(false)
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(stdin.writableEnded).toBe(true)
+    expect(pipe).toHaveBeenCalledOnce()
+    const next = new PassThrough()
+    next.on('data', () => stdout2.write(frameReply(1, 1)))
+    const stdout2 = new PassThrough()
+    pipe.mockReturnValueOnce({ ...pipe.mock.results[0]!.value, stdin: next, stdout: stdout2 })
+    await desktop.capture(frame, signal)
+    expect(pipe).toHaveBeenCalledTimes(2)
+  } finally { await desktop.dispose(); vi.useRealTimers() }
 })

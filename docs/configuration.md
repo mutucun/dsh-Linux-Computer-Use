@@ -9,6 +9,8 @@ These settings belong to the `computer-use-archlinux` Cordis entry. `readOnly` c
 | `display` | `$DISPLAY` | X11 display name |
 | `compositor` | `auto` | `auto` detects niri, Sway, Hyprland, a desktop portal or generic Wayland; also accepts `generic` and `portal` |
 | `niriCommand` / `swayCommand` / `hyprctlCommand` | `niri` / `swaymsg` / `hyprctl` | Compositor IPC clients; PATH names or absolute paths, never shell fragments |
+| `niriIpc` | `true` | Reuse a read-only niri socket. A custom `niriCommand` or `false` selects CLI reads. |
+| `waylandCapture` | `auto` | `auto` tries a persistent Wayland worker. `grim` forces the CLI. `screencopy` requires native capture. |
 | `grimCommand` / `wtypeCommand` | `grim` / `wtype` | Native Wayland capture and keyboard tools |
 | `xdotoolCommand` / `xpropCommand` / `xrandrCommand` / `importCommand` | `xdotool` / `xprop` / `xrandr` / `import` | X11 inventory, input and capture commands |
 | `pythonCommand` | `auto` | `auto` tries the managed environment, then `python3`, then provisions once. Any other value is used as written and must already import the helper dependencies |
@@ -30,6 +32,8 @@ These settings belong to the `computer-use-archlinux` Cordis entry. `readOnly` c
 | `maxImageBytes` | `16777216` | PNG file size limit before attachment normalization |
 | `maxSnapshots` | `16` | In-memory observation capabilities; oldest evicted first |
 | `snapshotTtlMs` | `30000` | Capability lifetime from observation completion |
+| `liveMaxFrameAgeMs` | `1500` | Maximum live observation age before a fresh check, 50–30000 ms. A missed refresh also triggers a check. |
+| `liveAdaptiveRefresh` | `true` | Slow down on unchanged frames and speed up after changes. Set `false` to keep the 500 ms interval. |
 | `maxPendingCalls` | `32` | Running plus queued calls; overflow rejects |
 | `maxTreeNodes` | `256` | Bounded accessibility traversal; result reports truncation |
 | `maxTreeDepth` | `12` | Maximum accessibility path depth |
@@ -41,4 +45,8 @@ Window inventory and semantic actions come from the selected layer: niri IPC, `s
 
 Before any desktop command, startup resolves an interpreter that can import `wayland` (and GI when accessibility is enabled). With `pythonCommand: auto`, a failure creates `venv/` with `--system-site-packages` so distribution GI stays visible, installs the pinned dependency, and probes again; later starts reuse it. Provisioning is the only step that writes to the machine or uses the network, and it reports the failing command rather than continuing with a partially prepared environment.
 
-Native Wayland screenshots use `grim -s 1`; X11 uses ImageMagick `import`; portal screenshots use one PipeWire frame and encode a bounded PNG. Image coordinates are remapped after attachment normalization. Output-local logical coordinates are inverse-transformed before virtual-pointer input. Unknown transforms reject rather than guessing.
+The native Wayland worker uses `python-wayland` and `pycairo` in the selected Python environment. It accepts `Normal` and `Flipped180` outputs with integer logical extents. The latter is a vertical flip, used by nested niri. Region requests keep their logical coordinates. The encoder combines the output flip with the frame's `Y_INVERT` flag.
+
+`auto` uses `grim -s 1` for custom `grimCommand` settings, other transforms or fractional logical extents. If the worker is unavailable, it falls back to `grim` for 30 seconds before retrying. Cancellation, identity changes, invalid payloads and size violations fail the current request. The native worker limits the shared buffer and encoded reply to 128 MiB each, with `maxImageBytes` also applied to the PNG. X11 uses ImageMagick `import`. Portal screenshots use PipeWire and GStreamer.
+
+The plugin rechecks window geometry and focus for input. Ordinary tools use stored-image pixels. The official CUA host converts to window units before native dispatch. Output-local logical coordinates are inverse-transformed before virtual-pointer input.

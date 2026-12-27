@@ -33,6 +33,7 @@ export interface Frame {
   outputY: number
   outputWidth: number
   outputHeight: number
+  scale: number
   transform: NonNullable<z.infer<typeof Output>['logical']>['transform']
   x: number
   y: number
@@ -64,7 +65,7 @@ export function frameFor(state: DesktopState, windowId: number, area: 'window' |
     throw new Error('Window is partly off-screen; focus or resize it before capture')
   }
   return { area, window, output: name, outputX: output.x, outputY: output.y, outputWidth: output.width, outputHeight: output.height,
-    transform: output.transform, x, y, width, height, fingerprint: createHash('sha256').update(JSON.stringify({ window, output, name })).digest('hex') }
+    transform: output.transform, scale: output.scale, x, y, width, height, fingerprint: createHash('sha256').update(JSON.stringify({ window, output, name })).digest('hex') }
 }
 
 /** Convert pixels in the stored (possibly normalized) image, not physical monitor pixels.

@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
+import { isDeepStrictEqual } from 'node:util'
 
 const root = process.env.SWAY_ACCEPTANCE_ROOT
 const expected = ['niri_observe', 'niri_capture', 'niri_window', 'niri_input', 'niri_accessibility', 'niri_activate',
@@ -38,6 +39,34 @@ async function waitForState(text, count) {
   return state
 }
 
+// In niri 26.04 a focused scrolling tile can have no workspace-view origin.
+// Only the disposable GTK client may change layout. Keep window-local clicks.
+async function prepareNiriWindow(ctx, fixture, focused) {
+  const current = state => {
+    const item = state.windows.find(w => w.id === fixture.id)
+    assert(item && item.pid === fixture.pid && item.app_id === fixture.app_id && item.title === fixture.title,
+      'niri fixture identity changed before capture')
+    return item
+  }
+  if (current(focused).layout.tile_pos_in_workspace_view != null) return
+  let state = await call(ctx, 'niri_window', { windowId: fixture.id, expectedAppId: fixture.app_id, action: 'float' })
+  assert.equal(state.dispatched, true, 'fixture float was not dispatched')
+  // Window actions acknowledge dispatch before the client necessarily resizes.
+  // Require two consecutive observations of the same usable layout.
+  let previous
+  const deadline = performance.now() + 3_000
+  for (;;) {
+    const item = current(state)
+    const { tile_pos_in_workspace_view: pos, window_size: [width, height] } = item.layout
+    const ready = item.is_focused && pos != null && width > 0 && height > 0
+    if (ready && previous && isDeepStrictEqual(item.layout, previous)) return { width, height }
+    previous = ready ? item.layout : undefined
+    assert(performance.now() < deadline, 'niri fixture did not acquire a stable focused floating layout within 3 seconds')
+    await delay(50)
+    state = await call(ctx, 'niri_observe', {})
+  }
+}
+
 export async function apply(ctx) {
   const steps = []
   const record = (step, detail) => steps.push({ step, ok: true, detail })
@@ -58,7 +87,8 @@ export async function apply(ctx) {
     assert(outputs.length > 0, 'no outputs')
     const inventory = observe.capabilities?.inventory
     if (process.env.SWAY_ACCEPTANCE_MANAGED === '1') assert.equal(inventory, 'ewmh', 'expected EWMH inventory')
-    record('observe', { provider, outputs, windows: observe.windows.length, inventory })
+    const geometry = provider === 'niri' ? outputs.map(name => observe.outputs[name].logical) : undefined
+    record('observe', { provider, outputs, windows: observe.windows.length, inventory, geometry })
 
     const fixture = readState()
     const matches = observe.windows.filter(item => item.title === 'DSH Niri Fixture')
@@ -73,6 +103,10 @@ export async function apply(ctx) {
     assert.equal(focused.dispatched, true)
     assert.equal(focused.windows.find(item => item.id === windowId)?.is_focused, true, 'fixture did not receive focus')
     record('focus', { dispatched: true, focused: true })
+    if (provider === 'niri') {
+      const floated = await prepareNiriWindow(ctx, window, focused)
+      if (floated) record('float', floated)
+    }
 
     const area = generic ? 'output' : 'window'
     async function capture() {
@@ -124,8 +158,13 @@ export async function apply(ctx) {
     assert.notEqual(live.frameId, liveStart.frameId, 'live action did not return a fresh frame')
     const liveState = await waitForState(text, 3)
     record('live-action', { count: liveState.count, frameId: live.frameId })
-    const liveFrame = await call(ctx, 'computer_session_frame', { sessionId: liveStart.sessionId })
+    const liveFrame = await call(ctx, 'computer_session_frame', { sessionId: liveStart.sessionId, includeStats: true })
     assert(liveFrame.frameId && liveFrame.snapshotId, 'missing live frame')
+    assert.equal(liveFrame.stats.actions, 1)
+    if (provider === 'niri') assert.equal(liveFrame.stats.transport.inventory, 'ipc')
+    const selected = process.env.SWAY_ACCEPTANCE_CAPTURE
+    if (selected && selected !== 'auto') assert.equal(liveFrame.stats.transport.capture, selected)
+    record('live-frame', liveFrame.stats)
     await call(ctx, 'computer_session_stop', { sessionId: liveStart.sessionId })
     record('live-stop', { sessionId: liveStart.sessionId })
     save(true)

@@ -1,3 +1,16 @@
+# v0.12.0
+
+修复高分辨率窗口在附件缩小后的 CUA 输入偏移。实时会话遇到跳帧或画面过旧时会先复查，发现变化就拒绝旧动作。请读取新帧后再决定下一步。
+
+- niri 复用只读 IPC 连接。原生 Wayland 通过常驻 Python 助手按需采集，每帧通过内存管道传输。
+- `waylandCapture` 默认为 `auto`。原生采集使用 `python-wayland` 和 `pycairo`，支持正常输出与嵌套 niri 使用的 `Flipped180` 垂直翻转。其他变换、部分分数缩放布局或缺少编码器时可回退到 `grim`。
+- `computer_session_frame` 设置 `includeStats: true` 后返回帧龄、耗时、跳帧、附件计数以及实际采集路径。
+- 可将 `niriIpc` 和 `liveAdaptiveRefresh` 设为 `false`，并设 `waylandCapture: grim`，恢复命令行采集和固定刷新间隔。过期画面保护仍生效。
+
+在隔离的 niri 26.04 会话中，`grim` 和 `screencopy` 两条路径分别通过了窗口采集、中文输入、点击、AT-SPI 激活和实时会话测试。已目视确认 `Flipped180` 输出上的原生窗口截图方向正确。各候选包的测试范围和单次采集耗时见[验收说明](https://github.com/mutucun/dsh-Linux-Computer-Use/blob/v0.12.0/docs/testing.md)。长期性能仍需单独测量。
+
+---
+
 # v0.11.2
 
 实时桌面会话现在会在空闲 30 秒后停止采集并释放名额。静止画面后台刷新时，Agent 可继续使用有效的 `frameId`。相同 PNG 可复用上一张附件，操作后仍须使用返回的新帧。

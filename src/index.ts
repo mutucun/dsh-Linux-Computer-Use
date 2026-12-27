@@ -13,6 +13,7 @@ import { makeHelper } from './helper.ts'
 import { createTools } from './tools.ts'
 import { resolvePython } from './python.ts'
 import { WaylandDesktop } from './desktops/wayland.ts'
+import { ScreencopyWorker } from './desktops/screencopy.ts'
 import { PortalConnection, PortalDesktop } from './desktops/portal.ts'
 import { X11Desktop } from './desktops/x11.ts'
 import { GenericWindows } from './windows/generic.ts'
@@ -92,15 +93,15 @@ export function sessionEnvironment(config: Config, env: NodeJS.ProcessEnv, compo
   return session
 }
 
-function windowLayer(compositor: Exclude<Compositor, 'portal'>, commands: LocalCommands, config: Config, helper: ReturnType<typeof makeHelper>): WindowLayer {
-  if (compositor === 'niri') return new NiriWindows(commands, config, helper)
+function windowLayer(compositor: Exclude<Compositor, 'portal'>, commands: LocalCommands, config: Config, helper: ReturnType<typeof makeHelper>, socketPath?: string): WindowLayer {
+  if (compositor === 'niri') return new NiriWindows(commands, config, helper, socketPath)
   if (compositor === 'sway') return new SwayWindows(commands, config)
   if (compositor === 'generic') return new GenericWindows(helper)
   return new HyprlandWindows(commands, config)
 }
 
 /** X11 and portal deployments never provision Python Wayland bindings. */
-async function createDesktop(kind: 'wayland' | 'x11', compositor: Compositor, config: Config, commands: LocalCommands, signal: AbortSignal): Promise<Desktop> {
+async function createDesktop(kind: 'wayland' | 'x11', compositor: Compositor, config: Config, commands: LocalCommands, signal: AbortSignal, socketPath?: string): Promise<Desktop> {
   const system = config.pythonCommand === 'auto' ? 'python3' : config.pythonCommand
   if (kind === 'x11') return new X11Desktop(commands, config, makeHelper(commands, system))
   const portal = () => new PortalDesktop(config, () => new PortalConnection(commands, system, config.maxOutputBytes), makeHelper(commands, system))
@@ -117,7 +118,8 @@ async function createDesktop(kind: 'wayland' | 'x11', compositor: Compositor, co
     const result = await helper({ operation: 'probe', accessibility: false }, AbortSignal.any([signal, AbortSignal.timeout(config.commandTimeoutMs)]))
     if (!(result as { protocols?: Record<string, number> }).protocols?.zwlr_screencopy_manager_v1) return portal()
   }
-  return new WaylandDesktop(commands, config, helper, windowLayer(compositor, commands, config, helper))
+  return new WaylandDesktop(commands, config, helper, windowLayer(compositor, commands, config, helper, socketPath),
+    () => new ScreencopyWorker(commands, python.command, config.maxImageBytes))
 }
 
 /** Activate a local provider; unloading cancels and joins queued and active work before releasing ownership.
@@ -158,7 +160,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         const runtime = local.get('subprocess')
         if (runtime === undefined) throw new Error('Local subprocess provider did not activate')
         const commands = new LocalCommands(runtime, config, env)
-        const desktop = await createDesktop(desktopKind, compositor, config, commands, lifetime.signal)
+        const desktop = await createDesktop(desktopKind, compositor, config, commands, lifetime.signal, env.NIRI_SOCKET)
         backend = new DesktopBackend(commands, config, inner.attachments, desktop)
         const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(config.commandTimeoutMs)])
         await backend.initialize(signal)

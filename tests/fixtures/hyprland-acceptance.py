@@ -1,5 +1,6 @@
 """Nest Hyprland in niri on private headless Sway. niri supplies xdg_wm_base v6."""
 import json
+from pathlib import Path
 import subprocess
 import sys
 
@@ -7,19 +8,12 @@ from acceptance import isolated, wayland_socket
 
 
 def nested_hyprland(session):
-    outer = session.sway()
-    outer.pop('SWAYSOCK')
-    niri = session.runtime / 'n'
+    outer = session.niri()
+    outer.pop('NIRI_SOCKET')
+    niri = Path(outer['XDG_RUNTIME_DIR'])
+    display = outer['WAYLAND_DISPLAY']
     hypr = session.runtime / 'h'
-    niri.mkdir(mode=0o700)
     hypr.mkdir(mode=0o700)
-    outer_display = str(session.runtime / outer['WAYLAND_DISPLAY'])
-    # The default niri config launches waybar, which can activate a second AT-SPI bus.
-    niri_config = session.root / 'niri.kdl'
-    niri_config.write_text('animations { off; }\n')
-    session.start(['niri', '-c', str(niri_config)],
-                  dict(outer, XDG_RUNTIME_DIR=str(niri), WAYLAND_DISPLAY=outer_display), 'niri.log')
-    display = session.wait_for(lambda: any(niri.glob('niri*.sock')) and wayland_socket(niri), 40, 'nested niri')
 
     config = session.root / 'hyprland.lua'
     config.write_text('hl.config({ misc = { disable_hyprland_logo = true, disable_splash_rendering = true },'

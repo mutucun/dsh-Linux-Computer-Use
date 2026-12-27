@@ -3,13 +3,14 @@
 模型工具 → 共享后端 → 桌面接缝 → 显示服务器实现。新增显示服务器时只需实现接缝，不必改动工具层。
 
 ```
-tools.ts            六个原生工具与结果投影
+tools.ts            六个原生工具、四个实时会话工具和结果投影
    │
 backend.ts          快照能力、输入校验、串行队列、附件存储
    │
 desktop.ts          Desktop 接缝：initialize / state / windowAction
    │                capture / pointer / type / key / tree / activate
-   ├─ desktops/wayland.ts    grim 截图 + wlr 虚拟指针 + wtype 键盘
+   ├─ desktops/wayland.ts    screencopy / grim 截图 + wlr 虚拟指针 + wtype 键盘
+   │      ├─ desktops/screencopy.ts ↔ helper/screencopy.py ↔ wl_shm
    │      └─ windows/       niri IPC ｜ swaymsg ｜ hyprctl ｜ foreign-toplevel
    ├─ desktops/portal.ts     xdg-desktop-portal + PipeWire + GStreamer
    └─ desktops/x11.ts        XTest 输入 + import 截图 + EWMH 窗口树
@@ -33,3 +34,9 @@ desktop.ts          Desktop 接缝：initialize / state / windowAction
 ## 坐标约定
 
 `DesktopState` 里的输出与窗口矩形一律是**逻辑坐标**：niri 直接给逻辑值；Sway 的 `rect` 是布局坐标；Hyprland 的 `monitors` 给的是模式分辨率，必须除以 `scale`。截图像素到逻辑坐标的换算由 `state.ts` 的 `frameFor` / `mapPoint` 统一完成，各实现不得自行换算。
+
+## 连接与采集生命周期
+
+- [niri IPC](https://niri-wm.github.io/niri/IPC.html) 每次按顺序请求 `Windows`、`Workspaces` 和 `Outputs`。复用连接，每轮重新取值。只有读请求允许回退到 CLI，窗口动作仍通过已有的受限助手派发一次。
+- [wlr-screencopy](https://wayland.app/protocols/wlr-screencopy-unstable-v1) 按需复制下一帧。常驻助手复用 Wayland 连接，用 `wl_shm` 接收图像，将 PNG 以长度头和二进制帧送回宿主。每次请求释放显示缓冲区，空闲 30 秒后关闭助手。原生路径保留 PNG 编码和管道复制。
+- 实时刷新沿用桌面队列。停止会话会撤销该会话的快照，已启动的采集助手可以继续为其他请求服务。插件卸载会取消任务、关闭 IPC 并等待助手退出。

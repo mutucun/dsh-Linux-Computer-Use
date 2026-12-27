@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { LiveSessionManager } from '../src/live-session.ts'
 import { DesktopBackend, SnapshotId } from '../src/backend.ts'
+import { createTools } from '../src/tools.ts'
 import type { Desktop } from '../src/desktop.ts'
 import type { Config } from '../src/config.ts'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
@@ -24,7 +25,7 @@ function fakeBackend() {
 }
 
 /** Keep real queue, snapshot expiry, frame fingerprints and input checks. */
-function fixture() {
+function fixture(options: Partial<Config> = {}) {
   const output = { x: 0, y: 0, width: 800, height: 600, scale: 1, transform: 'Normal' as const }
   const capture = vi.fn(async (): Promise<Buffer> => Buffer.from('same image'))
   const type = vi.fn(async () => {})
@@ -34,7 +35,7 @@ function fixture() {
     workspaces: [], outputs: { 'DP-1': { logical: output } },
   }) } as unknown as Desktop
   const config = { commandTimeoutMs: 5_000, maxPendingCalls: 8, maxImageBytes: 1024, maxSnapshots: 16, snapshotTtlMs: 750,
-    allowedAppIds: [], readOnly: { get: () => false }, maxTextLength: 100 } as unknown as Config
+    allowedAppIds: [], readOnly: { get: () => false }, maxTextLength: 100, ...options } as unknown as Config
   const saveImage = vi.fn(async ({ data }: { data: Buffer }) => ({ attachmentId: data.toString(), width: 800, height: 600,
     mediaType: 'image/png', bytes: data.length }))
   const backend = new DesktopBackend({ run: vi.fn() }, config, { saveImage } as unknown as AttachmentStore, desktop)
@@ -179,6 +180,82 @@ it('skips busy ticks and serializes foreground work behind an active refresh', a
     background.resolve(Buffer.from('done'))
     await backend.dispose()
   }
+})
+
+it.each(['read', 'changed', 'same', 'failed'])('rechecks skipped frames before %s without replaying input', async mode => {
+  vi.useFakeTimers()
+  const { backend, live, capture, type, owner, signal } = fixture({ snapshotTtlMs: 30_000 })
+  const gate = Promise.withResolvers<void>()
+  try {
+    const { data } = await live.start(7, 'window', owner, signal)
+    const pending = backend.queue.run(signal, () => gate.promise)
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(live.stats(data.sessionId, owner).droppedFrames).toBe(10)
+    gate.resolve()
+    await pending
+    if (mode === 'failed') capture.mockRejectedValueOnce(new Error('disconnected'))
+    else if (mode !== 'same') capture.mockResolvedValue(Buffer.from('new page'))
+    if (mode === 'read') {
+      const frame = await backend.queue.run(signal, s => live.frame(data.sessionId, owner, s))
+      expect(frame.data.frameId).not.toBe(data.frameId)
+      expect(frame.data.capturedAt - data.capturedAt).toBe(5_000)
+    } else {
+      const request = backend.queue.run(signal, s => live.action(data.sessionId, data.frameId, [{ kind: 'text', text: 'once' }], owner, s))
+      if (mode === 'same') await expect(request).resolves.toMatchObject({ results: [{ dispatched: true }] })
+      else await expect(request).rejects.toThrow(mode === 'failed' ? 'disconnected' : 'expired')
+      if (mode === 'changed') expect((await live.frame(data.sessionId, owner, signal)).data.frameId).not.toBe(data.frameId)
+      if (mode === 'failed') await expect(live.frame(data.sessionId, owner, signal)).rejects.toThrow('disconnected')
+    }
+    expect(capture).toHaveBeenCalledTimes(mode === 'same' ? 3 : 2)
+    expect(type).toHaveBeenCalledTimes(mode === 'same' ? 1 : 0)
+  } finally { gate.resolve(); await backend.dispose() }
+})
+
+it('limits frame age even before a scheduled refresh and reports stats only to the owner', async () => {
+  vi.useFakeTimers()
+  const { backend, live, capture, owner, signal } = fixture({ snapshotTtlMs: 30_000, liveMaxFrameAgeMs: 200 })
+  const tool = createTools(backend).find(t => t.name === 'computer_session_frame')!
+  try {
+    const { data } = await live.start(7, 'window', owner, signal)
+    await vi.advanceTimersByTimeAsync(200)
+    const args = { sessionId: data.sessionId, includeStats: true }
+    const read = (agent: object) => tool.execute(args, { agent, signal } as any)
+    await expect(read({})).rejects.toThrow('foreign')
+    await expect(read(owner)).resolves.toMatchObject({ data: { frameId: data.frameId, stats: {
+      frames: 2, actions: 0, frameAgeMs: 0, droppedFrames: 0, attachmentSaves: 1, queueWaitMs: expect.any(Number), lastCaptureMs: expect.any(Number),
+    } } })
+    expect(capture).toHaveBeenCalledTimes(2)
+  } finally { await backend.dispose() }
+})
+
+it('backs off after identical frames and speeds up after input', async () => {
+  vi.useFakeTimers()
+  const { backend, live, capture, owner, signal } = fixture({ snapshotTtlMs: 30_000 })
+  try {
+    const { data } = await live.start(7, 'window', owner, signal)
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(capture.mock.calls.length).toBeLessThan(11)
+    expect(live.stats(data.sessionId, owner).intervalMs).toBeGreaterThan(500)
+    await live.action(data.sessionId, data.frameId, [{ kind: 'text', text: 'resume' }], owner, signal)
+    expect(live.stats(data.sessionId, owner).intervalMs).toBeLessThanOrEqual(500)
+    const count = capture.mock.calls.length
+    await vi.advanceTimersByTimeAsync(500)
+    expect(capture.mock.calls.length).toBeGreaterThan(count)
+  } finally { await backend.dispose() }
+})
+
+it('enforces frame age for ordinary input using a live snapshot even at a fixed cadence', async () => {
+  vi.useFakeTimers()
+  const { backend, live, type, owner, signal, capture } = fixture({ snapshotTtlMs: 30_000, liveAdaptiveRefresh: false, liveMaxFrameAgeMs: 200 })
+  try {
+    const { data } = await live.start(7, 'window', owner, signal)
+    await vi.advanceTimersByTimeAsync(210)
+    await expect(backend.input(data.snapshotId, { kind: 'text', text: 'late' }, owner, signal)).rejects.toThrow('expired')
+    expect(type).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(4_790)
+    expect(capture).toHaveBeenCalledTimes(11)
+    expect(live.stats(data.sessionId, owner).intervalMs).toBe(500)
+  } finally { await backend.dispose() }
 })
 
 it('keeps only the newest frame and executes an ordered action batch', async () => {

@@ -21,8 +21,10 @@ cua.getApp(appId)
 
 ## Linux 映射
 
+- v0.12.0 起，官方 CUA 宿主已把模型图像上的坐标换算成窗口逻辑坐标。插件按窗口尺寸进行边界检查并加上窗口偏移，覆盖点击、移动、滚动和拖动的起终点。普通 `niri_input` 仍按存储图片尺寸换算。
+- CUA 输入前仍采集并复查窗口身份、焦点和几何，内部快照只记录所需的尺寸和状态。该步骤不向附件库重复提交图像。
 - niri、Sway、Hyprland 使用已有窗口层和原生 Wayland 输入。
-- generic Wayland 使用 foreign-toplevel。协议没有窗口矩形时，官方 CUA 截图只能退化为输出截图。
+- 通用 Wayland 使用 foreign-toplevel。缺少窗口矩形时，请用 `niri_capture` 显式指定 `area: output`。官方 CUA 窗口截图不会自动扩大到整个屏幕。
 - X11 使用 EWMH/RandR、XTest 和 ImageMagick `import`。
 - Portal 使用 ScreenCast/RemoteDesktop 和 PipeWire。第一次屏幕或输入请求由系统弹出授权。
 - AT-SPI 元素操作仍复用 Linux helper。generic Wayland 没有 PID 时使用唯一的 PID/标题目标列表。

@@ -20,7 +20,7 @@ function fakeBackend() {
     queue: new DesktopQueue(8, 5_000),
     state: async () => state,
     nativeCapture: async () => ({ data: Buffer.from('png'), frame: { window, output: 'DP-1', outputX: 0, outputY: 0, width: 640, height: 480 } }),
-    capture: async () => ({ data: { snapshotId: 'snap-1', width: 800, height: 600 }, image: { width: 800, height: 600 } }),
+    captureForInput: async () => ({ snapshotId: 'snap-1', width: 800, height: 600 }),
     input: async (...args: unknown[]) => { calls.push(['input', ...args]); return { dispatched: true } },
     windowAction: async (...args: unknown[]) => { calls.push(['windowAction', ...args]) },
     tree: async () => ({ snapshotId: 'backend-tree-1', nodes: [
@@ -160,6 +160,59 @@ it('converts relative coordinates and official modifier names for Linux input', 
   const keyCall = calls.filter(call => Array.isArray(call) && call[0] === 'input').at(-1) as any
   expect(keyCall[2]).toEqual({ kind: 'key', key: 'Return', modifiers: ['ctrl', 'shift'] })
   channel.close()
+})
+
+it('uses native CUA units once for 4K pointers and keeps stored-image scaling for normal tools', async () => {
+  const { backend: source } = fakeBackend()
+  const state = await source.state()
+  const layout = state.windows[0].layout
+  layout.window_size = [3840, 2160]
+  layout.window_offset_in_tile = [2, 3]
+  Object.assign(state.outputs['DP-1'].logical, { width: 4000, height: 2400, x: -4000, scale: 1.25 })
+  const pointer = vi.fn(async (_event: unknown) => {})
+  const capture = vi.fn(async () => Buffer.from('fixture'))
+  const observe = vi.fn(async () => state)
+  const desktop = { name: 'fixture', state: observe, capture, pointer } as unknown as Desktop
+  const config = { readOnly: { get: () => false }, allowedAppIds: [], maxImageBytes: 1024, maxSnapshots: 8,
+    snapshotTtlMs: 30_000, maxPendingCalls: 8, commandTimeoutMs: 5_000 } as unknown as Config
+  const saveImage = vi.fn(async () => ({ attachmentId: 'fixture', width: 2730, height: 1536 }))
+  const backend = new DesktopBackend({ run: vi.fn() }, config, { saveImage } as unknown as AttachmentStore, desktop)
+  const channel = createLinuxCuaChannel({ backend, config })
+  const target = { appHandle: 'org.test.Editor', windowId: 'linux-window:7' }
+  const send = (method: string, params: object) => reply(channel, { method, params: { ...target, ...params } })
+  try {
+    const click = await send('click', { x: 1920, y: 1080 })
+    expect(click.result?.dispatched).toBe(true)
+    expect(pointer.mock.calls[0]?.[0]).toMatchObject({ point: { x: 1932, y: 1103 } })
+    await send('drag', { fromX: 0, fromY: 0, toX: 3456, toY: 1944 })
+    expect(pointer.mock.calls[1]?.[0]).toMatchObject({ point: { x: 12, y: 23 }, target: { x: 3468, y: 1967 } })
+    await send('scroll', { x: 3839, y: 2159, deltaLinesY: -1 })
+    expect(pointer.mock.calls[2]?.[0]).toMatchObject({ point: { x: 3851, y: 2182 } })
+    expect((await send('mouseMove', { x: 3840, y: 10 })).error.message).toContain('outside')
+    expect(pointer).toHaveBeenCalledTimes(3)
+    expect(saveImage).not.toHaveBeenCalled()
+    expect(capture).toHaveBeenCalled()
+    const shot = await send('screenshot', {})
+    expect(shot.result.bounds).toEqual({ x: -3988, y: 23, width: 3840, height: 2160 })
+    const owner = {}; const signal = new AbortController().signal
+    const stored = await backend.capture(7, owner, signal)
+    await backend.input(stored.data.snapshotId, { kind: 'click', x: 1365, y: 768, button: 'left', axis: 'vertical' }, owner, signal)
+    expect(pointer.mock.calls[3]?.[0]).toMatchObject({ point: { x: 1932, y: 1103 } })
+    expect(saveImage).toHaveBeenCalledOnce()
+    state.windows[0].is_focused = false
+    expect((await send('click', { x: 0, y: 0 })).error.message).toContain('Focus')
+    expect(pointer).toHaveBeenCalledTimes(4)
+  } finally { channel.close(); await channel.waitForClose(); await backend.dispose() }
+})
+
+it('answers capability queries without accessing a display', async () => {
+  const { backend } = fakeBackend()
+  const state = vi.spyOn(backend, 'state')
+  const channel = createLinuxCuaChannel({ backend, config: { accessibility: false } as Config })
+  try {
+    expect((await reply(channel, { method: 'getCapabilities', params: {} })).result.platform).toBe('linux')
+    expect(state).not.toHaveBeenCalled()
+  } finally { channel.close(); await channel.waitForClose() }
 })
 
 it('maps CUA scroll lines to signed scroll pixels', async () => {

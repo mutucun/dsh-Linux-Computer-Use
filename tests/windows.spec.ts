@@ -1,8 +1,20 @@
 /** Compositor selection and the sway/Hyprland window layers, without a live session. */
-import { expect, it } from 'vitest'
+import { once } from 'node:events'
+import { mkdtemp, rmdir, writeFile } from 'node:fs/promises'
+import { createServer, type Socket } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { expect, it, vi } from 'vitest'
 import type { Commands } from '../src/commands.ts'
 import { Config, detectCompositor, sessionEnvironment } from '../src/index.ts'
 import { SwayWindows } from '../src/windows/sway.ts'
+import { NiriWindows } from '../src/windows/niri.ts'
+import { WaylandDesktop } from '../src/desktops/wayland.ts'
+import { DesktopBackend } from '../src/backend.ts'
+import { createLinuxCuaChannel } from '../src/cua-linux.ts'
+import { makeHelper } from '../src/helper.ts'
+import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { HyprlandWindows, addressId, idAddress } from '../src/windows/hyprland.ts'
 import { transformName, windowOnOutput } from '../src/windows.ts'
 
@@ -19,6 +31,182 @@ class Fixture implements Commands {
     return typeof value === 'string' ? value : JSON.stringify(value)
   }
 }
+
+const niriState = {
+  Windows: [{ id: 7, title: '编辑器', app_id: 'fixture', pid: 42, workspace_id: 1, is_focused: true,
+    layout: { tile_pos_in_workspace_view: [10, 20], window_offset_in_tile: [0, 0], window_size: [640, 480] } }],
+  Workspaces: [{ id: 1, idx: 1, name: null, output: 'DP-1', is_active: true }],
+  Outputs: { 'DP-1': { logical: { ...rect(0, 0), scale: 1, transform: 'Normal' } } },
+}
+const niriReply = (name: string, value = niriState[name as keyof typeof niriState]) => JSON.stringify({ Ok: { [name]: value } }) + '\n'
+
+/** A real private Unix stream, with no compositor, display or external commands. */
+async function withNiri(respond: (socket: Socket, name: string) => void,
+  test: (path: string, requests: string[], connections: Set<Socket>) => Promise<void>) {
+  const root = await mkdtemp(join(tmpdir(), 'niri-ipc-'))
+  const path = join(root, 'ipc.sock')
+  const connections = new Set<Socket>()
+  const requests: string[] = []
+  const server = createServer(socket => {
+    connections.add(socket)
+    createInterface({ input: socket }).on('line', line => {
+      const name = JSON.parse(line) as string
+      requests.push(name)
+      respond(socket, name)
+    })
+  })
+  try {
+    server.listen(path)
+    await once(server, 'listening')
+    await test(path, requests, connections)
+  } finally {
+    for (const socket of connections) socket.destroy()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    await rmdir(root)
+  }
+}
+
+it('reuses niri IPC, reads fresh state across UTF-8 fragments and keeps actions on the helper', async () => {
+  let observations = 0
+  await withNiri((socket, name) => {
+    if (name !== 'Windows') { socket.write(niriReply(name)); return }
+    const data = Buffer.from(niriReply(name, [{ ...niriState.Windows[0]!, title: `编辑器 ${++observations}` }]))
+    const cut = data.indexOf('编') + 1
+    socket.write(data.subarray(0, cut))
+    setImmediate(() => socket.write(data.subarray(cut)))
+  }, async (path, requests, connections) => {
+    const commands = new Fixture(() => { throw new Error('unexpected CLI') })
+    const helper = vi.fn(async () => ({ dispatched: true }))
+    const layer = new NiriWindows(commands, Config({}), helper, path)
+    const signal = AbortSignal.timeout(3_000)
+    expect((await layer.state(signal)).windows[0]?.title).toBe('编辑器 1')
+    expect((await layer.state(signal)).windows[0]?.title).toBe('编辑器 2')
+    expect(layer.stateTransport).toBe('ipc')
+    await layer.action({ action: 'focus', windowId: 7 }, signal)
+    expect(helper).toHaveBeenCalledWith({ operation: 'window_action', action: { FocusWindow: { id: 7 } } }, signal)
+    expect(connections.size).toBe(1)
+    expect(requests).toEqual(['Windows', 'Workspaces', 'Outputs', 'Windows', 'Workspaces', 'Outputs'])
+    const closed = once([...connections][0]!, 'close')
+    layer.dispose()
+    await closed
+  })
+})
+
+it('discards a partial niri observation on disconnect and reconnects on the next read', async () => {
+  let drop = true
+  await withNiri((socket, name) => {
+    if (name === 'Workspaces' && drop) { drop = false; socket.end(); return }
+    socket.write(niriReply(name))
+  }, async (path, _requests, connections) => {
+    const commands = new Fixture(argv => argv[3] === 'outputs' ? {} : [])
+    const layer = new NiriWindows(commands, Config({}), vi.fn(), path)
+    try {
+      const signal = AbortSignal.timeout(3_000)
+      expect((await layer.state(signal)).windows).toEqual([])
+      expect(layer.stateTransport).toBe('cli')
+      expect(commands.calls.map(argv => argv[3])).toEqual(['windows', 'workspaces', 'outputs'])
+      expect((await layer.state(signal)).windows).toHaveLength(1)
+      expect(layer.stateTransport).toBe('ipc')
+      expect(connections.size).toBe(2)
+    } finally { layer.dispose() }
+  })
+})
+
+it.each([['bad JSON', 'bad\n', 'Invalid'], ['wrong kind', '{"Ok":{"Outputs":{}}}\n', 'Mismatched'],
+  ['truncated', '{"Ok":', 'Truncated'], ['oversize', 'x'.repeat(1025), 'maxOutputBytes']])(
+  'rejects %s niri responses without falling through to another source', async (_mode, line, expected) => {
+    await withNiri(socket => socket.end(line), async path => {
+      const commands = new Fixture(() => [])
+      const layer = new NiriWindows(commands, Config({ maxOutputBytes: 1024 }), vi.fn(), path)
+      try {
+        await expect(layer.state(AbortSignal.timeout(3_000))).rejects.toThrow(expected)
+        expect(commands.calls).toHaveLength(0)
+      } finally { layer.dispose() }
+    })
+  })
+
+it('cancels an outstanding niri read without CLI retries and honors explicit overrides', async () => {
+  const controller = new AbortController()
+  await withNiri(() => controller.abort(new Error('cancelled by caller')), async (path, requests) => {
+    const commands = new Fixture(argv => argv[3] === 'outputs' ? {} : [])
+    const layer = new NiriWindows(commands, Config({}), vi.fn(), path)
+    await expect(layer.state(controller.signal)).rejects.toThrow('cancelled by caller')
+    expect(commands.calls).toHaveLength(0)
+    layer.dispose()
+    for (const opts of [{ niriCommand: 'custom' }, { niriIpc: false }]) {
+      const cli = new NiriWindows(commands, Config(opts), vi.fn(), path)
+      await cli.state(AbortSignal.timeout(3_000))
+      expect(cli.stateTransport).toBe('cli')
+      cli.dispose()
+    }
+    expect(commands.calls).toHaveLength(6)
+    expect(requests).toEqual(['Windows'])
+  })
+})
+
+it('counts niri command launches across fallback and persistent transports with the same calls', async () => {
+  await withNiri((socket, name) => { socket.write(niriReply(name)) }, async (path, requests, connections) => {
+    for (const native of [false, true]) {
+      const config = { ...Config({ niriIpc: native, waylandCapture: native ? 'auto' : 'grim' }), readOnly: { get: () => false } }
+      const signal = AbortSignal.timeout(5_000)
+      const owner = {}
+      let launches = 0
+      const commands: Commands = { async run(args, _signal, input) {
+        launches++
+        if (args[0] === 'fixture-python') return JSON.parse(input!).operation === 'probe'
+          ? JSON.stringify({ protocols: { zwlr_screencopy_manager_v1: 3, zwlr_virtual_pointer_manager_v1: 2, zwp_virtual_keyboard_manager_v1: 1 }, outputs: ['DP-1'], accessibility: false })
+          : '{"dispatched":true}'
+        if (args[0] === 'niri') {
+          if (args[3] === 'version') return '{"cli":"test","compositor":"test"}'
+          const item = Object.entries(niriState).find(([key]) => key.toLowerCase() === args[3])
+          if (!item) throw new Error('unexpected inventory query')
+          return JSON.stringify(item[1])
+        }
+        if (args[0] === 'grim') await writeFile(args.at(-1)!, 'fixture')
+        else if (args[0] !== 'wtype') throw new Error('unexpected command')
+        return ''
+      } }
+      const helper = makeHelper(commands, 'fixture-python')
+      const windows = new NiriWindows(commands, config, helper, path)
+      const desktop = new WaylandDesktop(commands, config, helper, windows, () => {
+        launches++
+        return { capture: async () => Buffer.from('fixture'), close: async () => {} }
+      })
+      const store = { saveImage: async () => ({ attachmentId: 'fixture', width: 640, height: 480 }) } as unknown as AttachmentStore
+      const backend = new DesktopBackend(commands, config, store, desktop)
+      const channel = createLinuxCuaChannel({ backend, config })
+      const cua = async (method: string, params = {}) => {
+        const result = once(channel.stdout, 'data')
+        channel.stdin.write(JSON.stringify({ id: method, method, params: { appHandle: 'fixture', windowId: 'linux-window:7', ...params } }) + '\n')
+        expect(JSON.parse((await result)[0].toString()).error).toBeUndefined()
+      }
+      const check = (fallback: number, persistent: number) => {
+        expect(launches).toBe(native ? persistent : fallback)
+        launches = 0
+      }
+      try {
+        await backend.initialize(signal)
+        launches = 0
+        await backend.capture(7, owner, signal); check(8, 1)
+        const shot = await backend.capture(7, owner, signal); check(8, 0)
+        const click = { kind: 'click', button: 'left', axis: 'vertical', x: 1, y: 2 } as const
+        await backend.input(shot.data.snapshotId, click, owner, signal); check(4, 1)
+        await cua('getCapabilities'); check(0, 0)
+        await cua('screenshot'); check(8, 0)
+        await cua('click', { x: 320, y: 240 }); check(12, 1)
+        await cua('typeText', { text: 'fixture' }); check(13, 2)
+        const { data } = await backend.live.start(7, 'window', owner, signal); check(8, 0)
+        await backend.live.action(data.sessionId, data.frameId, [click, { kind: 'text', text: 'fixture' },
+          { kind: 'key', key: 'Return', modifiers: [] }], owner, signal)
+        check(38, 5)
+        expect(backend.live.stats(data.sessionId, owner).transport).toEqual(native
+          ? { inventory: 'ipc', capture: 'screencopy' } : { inventory: 'cli', capture: 'grim' })
+      } finally { channel.close(); await channel.waitForClose(); await backend.dispose() }
+    }
+    expect(connections.size).toBe(1)
+    expect(requests.filter(v => v === 'Windows').length).toBeGreaterThan(10)
+  })
+})
 
 const swayTree = {
   id: 1, type: 'root', name: 'root', rect: rect(0, 0), nodes: [{

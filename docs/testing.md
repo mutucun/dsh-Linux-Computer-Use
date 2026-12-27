@@ -8,7 +8,30 @@ pnpm typecheck && pnpm lint && pnpm test && pnpm test:helper
 
 TypeScript 测试使用 DSH `0.2.2-rc.5` 的真实 Cordis 组合、原生工具执行器、子进程管理和附件存储，外部桌面命令由测试夹具提供。覆盖工具注册、截图附件、窗口动作、只读默认值、快照过期及复用、队列取消和坐标转换。Python 测试检查输出旋转与翻转、指针释放、AT-SPI 树遍历和状态变化。
 
-v0.11.2 用模拟时钟检验空闲释放、静止画面续期、跨工具快照失效、采集失败恢复与繁忙跳帧。模拟 Portal 进程记录授权请求，撤销共享后应只有最初的一次 `open`。Python 的 `acceptance_test.py` 单独检查四种桌面的验收判定，实际桌面流程需要另行运行。
+v0.11.2 用模拟时钟检验空闲释放、静止画面续期、跨工具快照失效、采集失败恢复与繁忙跳帧。模拟 Portal 进程记录授权请求，撤销共享后应只有最初的一次 `open`。Python 的 `acceptance_test.py` 单独检查验收判定和嵌套 niri 环境的套接字选择，实际桌面流程需要另行运行。
+
+### 0.12.0 无界面复查
+
+使用项目现有 Node 依赖。最后一条命令需要能导入 `wayland` 和 `cairo` 的项目 Python 解释器。它使用临时套接字模拟正常输出和 `Flipped180` 输出，分别验证窗口与整屏请求、共享内存文件描述符和 PNG 尺寸。翻转输出的窗口测试使用 934×1019 逻辑尺寸。此测试不连接实际桌面。
+
+```sh
+pnpm exec vitest run tests/linux.spec.ts
+pnpm exec vitest run tests/windows.spec.ts -t 'counts niri command'
+node --test tests/fixtures/niri-acceptance.test.mjs
+.venv-host/bin/python -B tests/fixtures/screencopy-wire.py
+```
+
+同一组无界面操作使用真实桌面队列、niri 客户端、CUA 通道和实时会话。测试在外部命令与采集助手的启动处计数，用私有套接字提供合成窗口数据。下表排除插件初始化，不代表实机的耗时或 CPU 降幅。
+
+| 操作 | 0.12.0 命令行模式 | 0.12.0 原生模式 |
+| --- | ---: | ---: |
+| 第一张窗口图 | 8 | 1 |
+| 复用连接后的窗口图 | 8 | 0 |
+| 已有快照的普通点击 | 4 | 1 |
+| CUA 截图 | 8 | 0 |
+| CUA 点击 | 12 | 1 |
+| CUA 输入文字 | 13 | 2 |
+| 已有会话中点击、输入、回车 | 38 | 5 |
 
 `tests/desktop.spec.ts` 保留可选的隔离 GTK 验证。根据需要在准备好 `Xvfb`、`dbus-run-session`、`niri`、`grim`、`wtype`、GTK 3 GI 和 AT-SPI 后手动执行：
 
@@ -20,7 +43,7 @@ DSH_NIRI_DESKTOP_TEST=1 DSH_NIRI_PYTHON="$PWD/.venv/bin/python" pnpm test:deskto
 
 ## 隔离验收的复现
 
-四个隔离验收脚本（Sway、通用 Wayland、Hyprland、X11）都以自身位置推导项目根目录，可在任意目录运行，结束时回收全部进程与临时目录。共同前置：
+隔离验收脚本支持 Sway、嵌套 niri、通用 Wayland、Hyprland、X11。它们以自身位置推导项目根目录，结束时回收进程与运行时目录，保留用户指定的日志目录。
 
 ```sh
 sudo pacman -S --needed sway grim wtype python-gobject at-spi2-core xdotool imagemagick xorg-xwayland
@@ -35,11 +58,41 @@ python3 -m venv --system-site-packages .venv-host
 | 验收 | 命令 |
 | --- | --- |
 | Sway | `python3 tests/fixtures/sway-acceptance.py "$(mktemp -d)"` |
+| niri（在私有 Sway 内，无需 Xvfb） | `python3 tests/fixtures/sway-acceptance.py "$(mktemp -d)" --compositor niri` |
 | 通用 Wayland | `python3 tests/fixtures/sway-acceptance.py "$(mktemp -d)" --compositor generic` |
 | Hyprland | `python3 tests/fixtures/hyprland-acceptance.py "$(mktemp -d)"` |
 | X11 | `python3 tests/fixtures/x11-acceptance.py "$(mktemp -d)"` |
 
-每个脚本在临时目录里写入 `acceptance.json` 记录逐项结果，并打印 `final app state`。四种桌面均要求 `"ok": true`、提供方与所选桌面一致、文本为 `你好 sway`、`count` 为 3。普通点击、AT-SPI 激活和实时会话点击各增加一次计数。通用 Wayland 没有可靠窗口 PID 时会从独立的 `accessibilityTargets` 选择唯一的 PID/标题组合。失败时请回传失败步骤、最终状态和 `dsh.log`、`sway.log`、`hyprland.log` 或 `xwayland.log` 中相关错误，隐去个人信息。
+### 0.12.0 双路径验收
+
+2026-12-27 在 Arch Linux 的无头 Sway 内运行 niri 26.04。首个候选包通过了 `grim` 验收，强制原生采集时在首帧前拒绝了 `winit` 的输出几何。修订包支持 [niri 的垂直翻转](https://github.com/niri-wm/niri/blob/v26.04/src/niri.rs#L2830-L2833) 后，强制 `screencopy` 复测通过。`observe` 记录的实际输出为 1916×1051，缩放为 1，变换为 `Flipped180`。
+
+两次成功的验收均通过 14 个步骤，浮动窗口和实时帧均为 934×1019。输入文本为 `你好 sway`，指针点击、AT-SPI 激活、实时会话点击依次将计数加到 1、2、3。
+
+| 候选包 | 实际采集与窗口查询 | 实时帧数 | 跳帧数 | 末次采集耗时 | 读帧时帧龄 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 首包 | `grim` + `ipc` | 2 | 0 | 128 ms | 131 ms |
+| 修订包 | `screencopy` + `ipc` | 2 | 0 | 57 ms | 60 ms |
+
+每行来自一次短会话，`lastCaptureMs` 只记录末次采集。评估稳定延迟和 CPU 占用需要另做多轮测量。
+
+脚本从 GTK 获取按钮坐标，画面方向需单独核对。已目视确认修订包通过 `screencopy` 保存的窗口截图方向正确，文字正向，自上而下依次为显示 `你好 sway` 的输入框、`Increment counter` 按钮和计数 `3`。
+
+在 Arch Linux 的项目根目录，确认 DSH CLI 在 `PATH` 中，`niri`、`sway`、`grim`、`wtype` 和上述 Python 环境可用，且 Python 可导入 `cairo`。分别强制两条路径，避免自动回退掩盖原生采集失败。以下命令通过无头 Sway 运行嵌套 niri，无需 Xvfb。移除 `--compositor niri` 可以单独验收 Sway。
+
+```bash
+export DSH_ACCEPTANCE_PACKAGE="$PWD/release/dsh-linux-computer-use-0.12.0.tgz"
+export DSH_ACCEPTANCE_PYTHON="$PWD/.venv-host/bin/python"
+for mode in screencopy grim; do
+  logs=$(mktemp -d) || break
+  printf '%s %s\n' "$mode" "$logs"
+  python3 tests/fixtures/sway-acceptance.py "$logs" --compositor niri --capture "$mode" || printf 'Failed: %s\n' "$mode"
+done
+```
+
+`observe` 步骤会记录 niri 输出的 `geometry`，包括变换和缩放。若平铺窗口没有可用原点，脚本只将已核对身份的临时 GTK 窗口设为浮动，等待布局稳定后采集窗口。两轮都应出现 `live-frame`，其 `detail.transport.capture` 应分别为 `screencopy` 和 `grim`，`detail.transport.inventory` 应为 `ipc`。若失败，先运行 `command -v dsh niri sway grim wtype` 和 `"$DSH_ACCEPTANCE_PYTHON" -c 'import wayland, gi, cairo'`。检查本轮临时目录中的 `plugin.log`、`dsh.log`、`sway.log` 和 `niri.log`，回传模式、输出几何、失败步骤和已脱敏错误即可。
+
+每个脚本在临时目录里写入 `acceptance.json` 记录逐项结果，并打印 `final app state`。五种桌面均要求 `"ok": true`、提供方与所选桌面一致、文本为 `你好 sway`、`count` 为 3。普通点击、AT-SPI 激活和实时会话点击各增加一次计数。通用 Wayland 没有可靠窗口 PID 时会从独立的 `accessibilityTargets` 选择唯一的 PID/标题组合。失败时请回传失败步骤、最终状态和相关错误，隐去个人信息。
 
 ## Sway
 

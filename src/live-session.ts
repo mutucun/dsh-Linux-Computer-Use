@@ -44,6 +44,11 @@ export interface LiveSessionStats {
   frames: number
   droppedFrames: number
   actions: number
+  frameAgeMs: number | null
+  lastCaptureMs: number
+  intervalMs: number
+  attachmentSaves: number
+  transport?: { capture: string; inventory: string }
 }
 
 type Session = {
@@ -91,19 +96,37 @@ export class LiveSessionManager {
     if (ownerCount >= this.maxSessionsPerOwner) throw new Error('Too many live desktop sessions for this Agent')
     this.checkRate(this.starts, owner, this.maxSessionStartsPerMinute, 'Live session start rate limit exceeded')
     const id = LiveSessionId.parse(randomUUID())
-    const capture: LiveCapture = {}
-    const stream = new FrameStream<LiveFrameResult>(async (currentSignal, previous) => {
+    const config = this.backend.configForLive
+    const base = Math.max(50, Math.round(1000 / this.fps))
+    const maxAge = config.liveMaxFrameAgeMs ?? 1_500
+    const adaptive = config.liveAdaptiveRefresh !== false && config.snapshotTtlMs >= base * 2
+    let stable = 0
+    let interval = base
+    const capture: LiveCapture = { attachmentSaves: 0, fresh: () => {
+      const frame = stream.latest
+      if (!frame || stream.missed) return false
+      const age = this.now() - frame.data.capturedAt
+      return age >= 0 && age < maxAge
+    } }
+    const stream: FrameStream<LiveFrameResult> = new FrameStream<LiveFrameResult>(async (currentSignal, previous) => {
       const last = capture.last
       const reusable = last?.valid() !== false
+      const capturedAt = this.now()
       const { data, image } = await this.backend.capture(windowId, owner, currentSignal, area, capture)
       // Background observations may renew an unchanged view. Explicit refreshes
       // after input never reuse an action token, even if no pixels changed.
-      const unchanged = previous && reusable && last?.fingerprint === capture.last?.fingerprint && previous.image.attachmentId === image.attachmentId
+      const unchanged = previous && reusable && last?.fingerprint === capture.last?.fingerprint && last?.digest === capture.last?.digest
+        && previous.image.attachmentId === image.attachmentId
         && previous.data.width === data.width && previous.data.height === data.height && previous.data.output === data.output
       const frameId = unchanged ? previous.data.frameId : LiveFrameId.parse(randomUUID())
-      return { image, data: { ...data, coordinates: 'stored-image-pixels', sessionId: id, frameId, capturedAt: this.now() } }
-    }, { intervalMs: Math.max(50, Math.round(1000 / this.fps)), timeoutMs: this.backend.configForLive.commandTimeoutMs,
-      queue: this.backend.queue, discard: () => { capture.last?.release(); delete capture.last } })
+      if (adaptive) {
+        stable = unchanged ? stable + 1 : 0
+        interval = stable >= 3 ? Math.min(2_000, config.snapshotTtlMs / 2, base * (stable >= 6 ? 4 : 2))
+          : last && !unchanged ? Math.max(50, Math.round(base / 2)) : base
+      }
+      return { image, data: { ...data, coordinates: 'stored-image-pixels', sessionId: id, frameId, capturedAt } }
+    }, { intervalMs: () => interval, timeoutMs: config.commandTimeoutMs,
+      queue: this.backend.queue, discard: () => { capture.last?.release(); delete capture.last; stable = 0; interval = base } })
     let frame: LiveFrameResult
     try {
       frame = await stream.start(signal)
@@ -125,7 +148,8 @@ export class LiveSessionManager {
     if (session.stream.error !== undefined) throw session.stream.error
     this.renew(session)
     if (session.capture.last?.valid() === false) return session.stream.refresh(signal)
-    return session.stream.latest ?? session.stream.refresh(signal)
+    if (!session.capture.fresh()) return session.stream.refresh(signal, session.stream.latest)
+    return session.stream.latest!
   }
 
   async action(id: string, frameId: string, actions: LiveAction[], owner: object | undefined, signal: AbortSignal) {
@@ -138,7 +162,11 @@ export class LiveSessionManager {
     session.expiresAt = Infinity
     try {
       await session.stream.pause()
+      // Do the refresh inline while holding the desktop queue. A changed view
+      // remains available for the next read, but cannot authorize this action.
+      if (!session.capture.fresh()) await session.stream.refresh(signal, session.stream.latest)
       if ((session.stream.latest?.data.frameId ?? '') !== frameId) throw new Error('Live frame expired; request a fresh frame before acting')
+      if (!session.capture.fresh()) throw new Error('Live frame expired during capture; request a fresh frame')
       const results: { kind: string; dispatched: boolean }[] = []
       for (const action of actions) {
         signal.throwIfAborted()
@@ -170,7 +198,11 @@ export class LiveSessionManager {
   /** Observable stream counters for diagnostics and tests. */
   stats(id: string, owner: object | undefined): LiveSessionStats {
     const session = this.get(id, owner)
-    return { frames: session.stream.captures, droppedFrames: session.stream.dropped, actions: session.actions }
+    const { stream, actions, capture } = session
+    return { frames: stream.captures, droppedFrames: stream.dropped, actions,
+      frameAgeMs: stream.latest ? Math.max(0, this.now() - stream.latest.data.capturedAt) : null,
+      lastCaptureMs: stream.lastCaptureMs, intervalMs: stream.intervalMs, attachmentSaves: capture.attachmentSaves,
+      ...(capture.transport ? { transport: capture.transport } : {}) }
   }
 
   async dispose() {

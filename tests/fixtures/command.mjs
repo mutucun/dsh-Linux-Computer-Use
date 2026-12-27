@@ -5,6 +5,17 @@ import { createInterface } from 'node:readline'
 import { existsSync } from 'node:fs'
 const root = process.env.XDG_RUNTIME_DIR
 const args = process.argv.slice(2)
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWNgZGIGAAAOAAeCcsnOAAAAAElFTkSuQmCC', 'base64')
+if (args[0] === '-u' && args[1]?.endsWith('screencopy.py')) {
+  for await (const line of createInterface({ input: process.stdin })) {
+    const request = JSON.parse(line)
+    await appendFile(join(root, 'native.jsonl'), JSON.stringify({ pid: process.pid, request }) + '\n')
+    process.stdout.write('{"by')
+    process.stdout.write(Buffer.concat([Buffer.from(`tes":${png.length}}\n`), png.subarray(0, 16)]))
+    process.stdout.write(png.subarray(16))
+  }
+  process.exit(0)
+}
 if (args[0]?.endsWith('portal.py')) {
   for await (const line of createInterface({ input: process.stdin })) {
     const req = JSON.parse(line)
@@ -13,7 +24,7 @@ if (args[0]?.endsWith('portal.py')) {
     const result = { probe: { screencast: true, remoteDesktop: true, pointer: true, keyboard: true },
       open: { width: 1280, height: 720, pointer: req.input, keyboard: req.input }, status,
       capture: { captured: true }, close: { closed: true } }[req.operation] ?? { dispatched: true }
-    if (req.operation === 'capture') await writeFile(req.path, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWNgZGIGAAAOAAeCcsnOAAAAAElFTkSuQmCC', 'base64'))
+    if (req.operation === 'capture') await writeFile(req.path, png)
     console.log(JSON.stringify({ ok: true, result }))
     if (req.operation === 'close') break
   }
@@ -40,5 +51,5 @@ if (args[0]?.endsWith('desktop.py')) {
   else if (args[2] === 'raw-request') output({ Ok: 'Handled' })
   else output(state[args[2]])
 } else if (args.includes('-g') || args.includes('-o')) {
-  await writeFile(args.at(-1), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWNgZGIGAAAOAAeCcsnOAAAAAElFTkSuQmCC', 'base64'))
+  await writeFile(args.at(-1), png)
 }

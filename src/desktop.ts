@@ -16,6 +16,8 @@ export interface PointerEvent {
 export interface Desktop {
   /** Display server reported in observations and errors. */
   readonly name: string
+  /** Actual path used for a completed observation. */
+  transport?(): { capture: string; inventory: string }
   /** Verify prerequisites once at startup; returns the capability record to publish. */
   initialize(signal: AbortSignal): Promise<unknown>
   /** A live refresh may only reuse the grant selected on its first capture. */

@@ -35,6 +35,7 @@ def same_compositor():
         path = os.environ.get(variable)
         if path and peer(path) != expected:
             raise RuntimeError(f"{variable} and WAYLAND_DISPLAY do not belong to the same compositor")
+    return expected
 
 
 def wayland_session():

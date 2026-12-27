@@ -126,6 +126,23 @@ class Session:
         display = self.wait_for(lambda: wayland_socket(self.runtime), 10, 'Sway display')
         return dict(base, WAYLAND_DISPLAY=display, SWAYSOCK=str(sock))
 
+    def niri(self):
+        """Start niri on the private Sway display and select only its own sockets."""
+        outer = self.sway()
+        outer.pop('SWAYSOCK')
+        runtime = self.runtime / 'n'
+        runtime.mkdir(mode=0o700)
+        display = str(self.runtime / outer['WAYLAND_DISPLAY'])
+        # The default niri config launches waybar and can activate another AT-SPI bus.
+        config = self.root / 'niri.kdl'
+        config.write_text('animations { off; }\n')
+        self.start(['niri', '-c', str(config)], dict(outer, XDG_RUNTIME_DIR=str(runtime),
+                   WAYLAND_DISPLAY=display), 'niri.log')
+        ipc = self.wait_for(lambda: next((p for p in runtime.glob('niri*.sock') if p.is_socket()), None),
+                            40, 'nested niri IPC socket')
+        name = self.wait_for(lambda: wayland_socket(runtime), 10, 'nested niri display')
+        return dict(outer, XDG_RUNTIME_DIR=str(runtime), WAYLAND_DISPLAY=name, NIRI_SOCKET=str(ipc))
+
     def accessibility(self, env):
         self.start(['/usr/lib/at-spi-bus-launcher', '--launch-immediately'], env, 'atspi.log')
 

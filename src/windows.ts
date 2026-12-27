@@ -13,6 +13,8 @@ export interface WindowRequest {
 export interface WindowLayer {
   /** Compositor family reported in observations and errors. */
   readonly name: string
+  readonly stateTransport?: 'cli' | 'ipc'
+  dispose?(): void
   /** Read windows, workspaces and logical outputs. */
   state(signal: AbortSignal): Promise<DesktopState>
   /** Verify compositor-specific preconditions once at startup. */

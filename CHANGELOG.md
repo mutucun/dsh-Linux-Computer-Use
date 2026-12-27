@@ -2,6 +2,14 @@
 
 按版本倒序。每版都经过 `pnpm typecheck`、`pnpm lint`、`pnpm test`、`pnpm test:helper`。
 
+## 0.12.0
+
+- 官方 CUA 直接使用宿主换算好的窗口坐标。内部输入校验保留新截图和一次性快照，省去重复附件保存。
+- 实时帧过期或错过刷新时先复查。画面变化会拒绝旧动作。静止时降低采集频率，`computer_session_frame` 可选 `includeStats`。
+- niri 通过持久 Unix 套接字查询最新状态，断线时按整轮回退。Wayland 可通过常驻助手和共享内存采集，支持 `grim` 回退。
+- 原生采集支持嵌套 niri 的 `Flipped180` 输出，保持窗口逻辑区域不变，并在编码时合并输出翻转与缓冲区的 `Y_INVERT` 标记。
+- 新增 `niriIpc`、`waylandCapture`、`liveMaxFrameAgeMs`、`liveAdaptiveRefresh`。隔离 Sway 验收可通过 `--capture` 指定采集实现。
+
 ## 0.11.2
 
 - 实时会话空闲 30 秒后自动回收，停止、到期和卸载都会取消采集并释放快照。

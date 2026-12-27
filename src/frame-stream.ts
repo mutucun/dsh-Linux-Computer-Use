@@ -3,7 +3,7 @@ import type { DesktopQueue } from './commands.ts'
 
 export interface FrameStreamOptions {
   /** Desired interval between completed captures, in milliseconds. */
-  intervalMs: number
+  intervalMs: number | (() => number)
   /** Per-capture deadline. */
   timeoutMs: number
   /** Only timer-driven captures acquire this queue. Tool calls already hold it. */
@@ -28,12 +28,18 @@ export class FrameStream<T> {
   private failure: unknown
   captures = 0
   dropped = 0
+  missed = false
+  lastCaptureMs = 0
 
   constructor(private readonly capture: (signal: AbortSignal, previous?: T) => Promise<T>, private readonly options: FrameStreamOptions) {}
 
   get latest(): T | undefined { return this.frame }
   get error(): unknown { return this.failure }
   get isStopped(): boolean { return this.lifetime.signal.aborted }
+  get intervalMs(): number {
+    const { intervalMs } = this.options
+    return typeof intervalMs === 'number' ? intervalMs : intervalMs()
+  }
 
   /** Capture the first frame, then keep the latest frame refreshed. */
   async start(signal: AbortSignal): Promise<T> {
@@ -44,20 +50,20 @@ export class FrameStream<T> {
 
   private schedule(): void {
     if (this.isStopped || this.paused) return
-    this.timer = setTimeout(() => { void this.tick() }, this.options.intervalMs)
+    this.timer = setTimeout(() => { void this.tick() }, this.intervalMs)
     this.timer.unref?.()
   }
 
   private async tick(): Promise<void> {
     if (this.isStopped || this.paused) return
     const { queue, timeoutMs } = this.options
-    if (this.inFlight || queue?.busy) { this.dropped++; this.schedule(); return }
+    if (this.inFlight || queue?.busy) { this.dropped++; this.missed = true; this.schedule(); return }
     try {
       const refresh = (signal: AbortSignal) => this.refresh(signal, this.frame)
       if (queue) await queue.run(this.lifetime.signal, refresh, timeoutMs)
       else await refresh(AbortSignal.timeout(timeoutMs))
     } catch (error) {
-      this.invalidate(error)
+      if (this.error === undefined) this.invalidate(error)
     } finally {
       this.schedule()
     }
@@ -74,14 +80,20 @@ export class FrameStream<T> {
     const combined = AbortSignal.any([this.lifetime.signal, signal])
     combined.throwIfAborted()
     if (this.inFlight) return this.inFlight
+    const start = performance.now()
     try {
       this.inFlight = this.capture(combined, previous)
       const frame = await this.inFlight
       combined.throwIfAborted()
       this.frame = frame
+      this.missed = false
+      this.lastCaptureMs = Math.round(performance.now() - start)
       this.captures++
       this.failure = undefined
       return this.frame
+    } catch (error) {
+      this.invalidate(error)
+      throw error
     } finally {
       this.inFlight = undefined
     }

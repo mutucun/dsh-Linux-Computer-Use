@@ -113,7 +113,13 @@ def _connected(session):
     if session is not None:
         yield session
         return
+    with wayland_connection() as (connection, wayland):
+        yield _discover(connection, wayland)
 
+
+@contextmanager
+def wayland_connection():
+    """Own an isolated object table and one explicitly drained display connection."""
     import wayland
     from wayland.proxy import Proxy
     from wayland.state import WaylandState
@@ -150,26 +156,41 @@ def _connected(session):
     # blocking recv first, including when a request fails or is interrupted.
     with connection._socket._socket as stream:
         try:
-            yield _discover(connection, wayland)
+            yield connection, wayland
         finally:
             stream.shutdown(socket.SHUT_RDWR)
             connection.disconnect()
 
 
-def _discover(connection, wayland):
+def protocol_registry(connection, wayland):
     display = connection.new_object(wayland.wl_display)
+
+    def release(id):
+        # python-wayland 1.0 retains client proxies unless we retire the IDs
+        # that the compositor has acknowledged, including sync callbacks.
+        obj = connection.object_id_to_object_reference(id)
+        if obj is not None:
+            connection.delete_object_reference(id, obj)
+
+    display.events.delete_id += release
+
+    def wait(done):
+        deadline = time.monotonic() + 3
+        while not done():
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Wayland display did not respond')
+            if connection.get_next_message():
+                display.dispatch_pending()
+            elif not connection._socket.is_alive():
+                raise RuntimeError('Wayland connection closed before sync')
+            else:
+                time.sleep(0.001)
 
     def sync():
         done = []
         callback = display.sync()
         callback.events.done += lambda callback_data: done.append(True)
-        while not done:
-            if connection.get_next_message():
-                display.dispatch_pending()
-            elif not connection._socket.is_alive():
-                raise RuntimeError("Wayland connection closed before sync")
-            else:
-                time.sleep(0.001)
+        wait(lambda: done)
 
     registry = display.get_registry()
     advertised = {}
@@ -181,6 +202,12 @@ def _discover(connection, wayland):
         return [registry.bind(name, interface, min(version, supported))
                 for name, (kind, supported) in advertised.items() if kind == interface]
 
+    return SimpleNamespace(bind=bind, sync=sync, wait=wait, advertised=advertised)
+
+
+def _discover(connection, wayland):
+    registry = protocol_registry(connection, wayland)
+    bind, sync = registry.bind, registry.sync
     outputs, windows = {}, []
     xdg = bind("zxdg_output_manager_v1", 3)
     for obj in bind("wl_output", 4):

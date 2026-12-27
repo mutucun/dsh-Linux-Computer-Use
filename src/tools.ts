@@ -32,7 +32,7 @@ export function renderResult(value: unknown): ContentBlock[] {
  */
 export function createTools(backend: DesktopBackend): ToolDefinition[] {
   function tool<T extends z.ZodType>(name: string, description: string, parameters: T,
-    body: (args: z.infer<T>, exec: ToolRunContext, signal: AbortSignal) => Promise<unknown>, image = false): ToolDefinition {
+    body: (args: z.infer<T>, exec: ToolRunContext, signal: AbortSignal, queueWaitMs: number) => Promise<unknown>, image = false): ToolDefinition {
     return {
       // Zod attaches non-enumerable Standard Schema functions; the Host requires pure JSON.
       name, description, parameters: structuredClone(z.toJSONSchema(parameters, { target: 'draft-7', io: 'input' })),
@@ -41,8 +41,9 @@ export function createTools(backend: DesktopBackend): ToolDefinition[] {
       isConcurrencySafe: () => false,
       async execute(args, exec) {
         const request = parameters.parse(args)
+        const entered = performance.now()
         return backend.queue.run(exec.signal, async signal => {
-          const result = await body(request, exec, signal)
+          const result = await body(request, exec, signal, Math.round(performance.now() - entered))
           return Result.parse(image ? result : { data: result })
         }, image ? backend.captureTimeoutMs : undefined)
       },
@@ -58,9 +59,14 @@ export function createTools(backend: DesktopBackend): ToolDefinition[] {
     tool('computer_session_start', 'Start a latest-frame Linux desktop session. The session keeps only the newest frame and binds it to this Agent.',
       z.object({ windowId: Id, area: z.enum(['window', 'output']).default('output') }),
       (args, exec, signal) => backend.live.start(args.windowId, args.area, exec.agent, signal), true),
-    tool('computer_session_frame', 'Return the newest screenshot from a live Linux desktop session.',
-      z.object({ sessionId: z.string().uuid() }),
-      (args, exec, signal) => backend.live.frame(args.sessionId, exec.agent, signal), true),
+    tool('computer_session_frame', 'Return the newest screenshot. Set includeStats for frame age, capture time, queue wait and session counters.',
+      z.object({ sessionId: z.string().uuid(), includeStats: z.boolean().optional() }),
+      async (args, exec, signal, queueWaitMs) => {
+        const frame = await backend.live.frame(args.sessionId, exec.agent, signal)
+        if (!args.includeStats) return frame
+        const stats = { ...backend.live.stats(args.sessionId, exec.agent), queueWaitMs }
+        return { image: frame.image, data: { ...frame.data, stats } }
+      }, true),
     tool('computer_session_action', 'Run a bounded ordered action batch against the newest live frame, then return the next frame.',
       z.object({ sessionId: z.string().uuid(), frameId: z.string().uuid(), actions: z.array(Input).min(1).max(16) }),
       async (args, exec, signal) => {
