@@ -6,10 +6,10 @@ import { z } from 'zod'
 import type { Commands } from '../commands.ts'
 import type { Config } from '../config.ts'
 import type { Helper } from '../helper.ts'
-import type { Desktop, PointerEvent } from '../desktop.ts'
+import type { CaptureHint, CaptureMetadata, Desktop, PointerEvent } from '../desktop.ts'
 import type { DesktopState, Frame } from '../state.ts'
 import type { WindowLayer, WindowRequest } from '../windows.ts'
-import { CaptureUnavailable, type ScreencopyWorker } from './screencopy.ts'
+import { CaptureUnavailable, type CaptureResult, type ScreencopyWorker } from './screencopy.ts'
 
 type Worker = Pick<ScreencopyWorker, 'capture' | 'close'>
 
@@ -28,6 +28,8 @@ export class WaylandDesktop implements Desktop {
   private closing = Promise.resolve()
   private retryAt = 0
   private lastCapture = 'none'
+  private lastPng?: { rawDigest?: string; data: Buffer }
+  private lastMeta: CaptureMetadata = {}
   constructor(
     private readonly commands: Commands,
     private readonly config: Config,
@@ -55,6 +57,12 @@ export class WaylandDesktop implements Desktop {
 
   transport() { return { capture: this.lastCapture, inventory: this.windows.stateTransport ?? this.name } }
 
+  captureMeta(): CaptureMetadata { return this.lastMeta }
+
+  watchChanges(notify: () => void): () => void {
+    return this.windows.watchChanges?.(notify) ?? (() => {})
+  }
+
   private release() {
     clearTimeout(this.idle)
     if (this.worker) {
@@ -64,13 +72,17 @@ export class WaylandDesktop implements Desktop {
     return this.closing
   }
 
-  async dispose() { this.windows.dispose?.(); await this.release() }
+  async dispose() {
+    this.windows.dispose?.()
+    await (this.helper as Helper & { dispose?: () => Promise<void> }).dispose?.()
+    await this.release()
+  }
 
   windowAction(request: WindowRequest, signal: AbortSignal): Promise<void> {
     return this.windows.action(request, signal)
   }
 
-  async capture(frame: Frame, signal: AbortSignal): Promise<Buffer> {
+  async capture(frame: Frame, signal: AbortSignal, hint?: CaptureHint): Promise<Buffer> {
     if (!this.protocols.zwlr_screencopy_manager_v1) throw new Error('No zwlr_screencopy_manager_v1. Select compositor: portal for ScreenCast.')
     const mode = this.config.waylandCapture
     // Both layouts preserve the buffer axes. The encoder corrects the row order.
@@ -85,8 +97,34 @@ export class WaylandDesktop implements Desktop {
       await this.closing
       signal.throwIfAborted()
       try {
-        this.worker ??= this.connect()
-        const png = await this.worker.capture(frame, signal)
+        const worker = this.worker ??= this.connect()
+        const run = async (requestHint?: CaptureHint): Promise<CaptureResult> => {
+          let result = await worker.capture(frame, signal, requestHint)
+          if (result.idle) {
+            result = await worker.capture(frame, signal, { live: true,
+              ...(requestHint?.previous ? { previous: requestHint.previous } : {}) })
+          }
+          const setMeta = (value: CaptureResult) => {
+            this.lastMeta = {
+              ...(value.rawDigest ? { rawDigest: value.rawDigest } : {}),
+              ...(value.captureMs !== undefined ? { captureMs: value.captureMs } : {}),
+              ...(value.encodeMs !== undefined ? { encodeMs: value.encodeMs } : {}),
+              ...(value.bufferReused !== undefined ? { bufferReused: value.bufferReused } : {}),
+            }
+          }
+          if (result.unchanged) {
+            if (this.lastPng && result.rawDigest && this.lastPng.rawDigest === result.rawDigest) {
+              setMeta(result)
+              return { ...result, png: this.lastPng.data }
+            }
+            if (requestHint?.live) result = await worker.capture(frame, signal, { live: true })
+          }
+          if (!result.png) throw new Error('Wayland capture returned no PNG')
+          if (result.rawDigest) this.lastPng = { rawDigest: result.rawDigest, data: result.png }
+          setMeta(result)
+          return result
+        }
+        const result = await run(hint)
         signal.throwIfAborted()
         this.lastCapture = 'screencopy'
         this.idle = setTimeout(() => {
@@ -94,7 +132,7 @@ export class WaylandDesktop implements Desktop {
           void this.release().catch(() => { this.retryAt = Date.now() + 30_000 })
         }, 30_000)
         this.idle.unref()
-        return png
+        return result.png!
       } catch (error) {
         await this.release()
         signal.throwIfAborted()

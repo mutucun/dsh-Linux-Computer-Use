@@ -10,6 +10,12 @@ TypeScript 测试使用 DSH `0.2.2-rc.5` 的真实 Cordis 组合、原生工具�
 
 v0.11.2 用模拟时钟检验空闲释放、静止画面续期、跨工具快照失效、采集失败恢复与繁忙跳帧。模拟 Portal 进程记录授权请求，撤销共享后应只有最初的一次 `open`。Python 的 `acceptance_test.py` 单独检查验收判定和嵌套 niri 环境的套接字选择，实际桌面流程需要另行运行。
 
+### 0.13.0 无界面复查
+
+`pnpm test` 包含新增的批量输入预检、失败进度、刷新定时、常驻输入助手、niri 事件和 live 摘要/缓冲复用用例；`pnpm test:helper` 包含 portal 参数签名、输入助手及 screencopy 回归。当前为 135 个 TypeScript 测试和 52 个 Python 测试。`tests/fixtures/screencopy-wire.py` 继续用私有合成套接字验证 Python 绑定，不连接桌面。真实桌面性能仍须按隔离验收另行测量。
+
+2026-12-28 在隔离 niri 26.04 会话中，`0.13.0` 候选包分别强制 `screencopy` 和 `grim` 均通过 14 个步骤，最终状态为 `{"text":"你好 sway","count":3}`，两轮 `transport.inventory` 均为 `ipc`。`screencopy` 的 `live-frame` 为 2 帧、0 跳帧、1 个动作、末次采集 60 ms、帧龄 62 ms；`grim` 分别为 146 ms、148 ms。两轮安装目录各有 56 个运行文件，与包逐字节一致；这些是单次短会话观测，不是稳定性能结论。
+
 ### 0.12.0 无界面复查
 
 使用项目现有 Node 依赖。最后一条命令需要能导入 `wayland` 和 `cairo` 的项目 Python 解释器。它使用临时套接字模拟正常输出和 `Flipped180` 输出，分别验证窗口与整屏请求、共享内存文件描述符和 PNG 尺寸。翻转输出的窗口测试使用 934×1019 逻辑尺寸。此测试不连接实际桌面。

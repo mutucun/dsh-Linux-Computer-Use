@@ -17,11 +17,16 @@ def cancel(_signum, _frame):
     raise InterruptedError("Desktop command cancelled")
 
 
+def peer_credentials(client):
+    """Return the PID, UID and GID of the peer on a connected Unix socket."""
+    return struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+
+
 def peer(path):
     """Process identity behind one Unix socket."""
     with socket.socket(socket.AF_UNIX) as client:
         client.connect(path)
-        return struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        return peer_credentials(client)
 
 
 def same_compositor():
@@ -83,9 +88,9 @@ def untransform(x, y, transform):
     }[transform]
 
 
-def pointer(request):
+def pointer(request, *, session=None):
     """Send one output-bound absolute pointer operation and an acknowledged release."""
-    objects, outputs, sync = wayland_session()
+    objects, outputs, sync = wayland_session() if session is None else session
     manager, version = objects["zwlr_virtual_pointer_manager_v1"]
     if version < 2:
         raise RuntimeError("Output-bound input requires virtual-pointer version 2")
@@ -379,7 +384,8 @@ def main(request):
                 from gi.repository import Atspi
             except (ImportError, ValueError):
                 available = False
-        return {"protocols": {name: value[1] for name, value in objects.items()}, "outputs": list(outputs), "accessibility": available}
+        return {"protocols": {name: value[1] for name, value in objects.items()}, "outputs": list(outputs),
+                "accessibility": available, "inputWorker": True}
     if request["operation"] == "window_action":
         return window_action(request["action"])
     if request["operation"] == "pointer":

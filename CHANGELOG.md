@@ -2,6 +2,13 @@
 
 按版本倒序。每版都经过 `pnpm typecheck`、`pnpm lint`、`pnpm test`、`pnpm test:helper`。
 
+## 0.13.0
+
+- 批量动作预检全部参数，失败时报告步骤、阶段和已确认的派发数；`computer_session_frame` 可在失败后用 `refresh: true` 重新观察。
+- 主动刷新重新计时，中间帧不再保存为附件；`includeStats` 增加 `intermediateFrames` 和 `lastBatchFailure`。
+- 原生采集在 PNG 编码前比较原始像素摘要，复用已释放的共享内存缓冲区；`copy_with_damage` 仅用于后台采集，超时回退完整采集。niri 支持事件流唤醒和 IPC 退避重连；常驻 Wayland 输入助手空闲回收且不重放输入。
+- 修复 GNOME portal 输入 D-Bus 签名 `(oa{sv}iu)`；修复 DSH 0.4 官方 CUA 的 `agents` 注入。新增 `niriEvents` 配置。
+
 ## 0.12.0
 
 - 官方 CUA 直接使用宿主换算好的窗口坐标。内部输入校验保留新截图和一次性快照，省去重复附件保存。

@@ -15,6 +15,8 @@ export interface WindowLayer {
   readonly name: string
   readonly stateTransport?: 'cli' | 'ipc'
   dispose?(): void
+  /** Optional invalidation hints for live refreshes; hints never authorize input. */
+  watchChanges?(notify: () => void): () => void
   /** Read windows, workspaces and logical outputs. */
   state(signal: AbortSignal): Promise<DesktopState>
   /** Verify compositor-specific preconditions once at startup. */

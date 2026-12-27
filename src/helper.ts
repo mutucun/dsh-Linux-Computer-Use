@@ -7,6 +7,7 @@ export const helperPath = fileURLToPath(new URL('../helper/desktop.py', import.m
 
 /** Run the helper over stdin so no request text reaches a shell command line. */
 export type Helper = (request: object, signal: AbortSignal) => Promise<unknown>
+export type DisposableHelper = Helper & { dispose(): Promise<void> }
 
 /** Bind one interpreter and command runner into the shared helper interface. */
 export function makeHelper(commands: Commands, python: string): Helper {

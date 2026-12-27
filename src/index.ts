@@ -9,7 +9,8 @@ import { Config } from './config.ts'
 
 import { LocalCommands } from './commands.ts'
 import { DesktopBackend } from './backend.ts'
-import { makeHelper } from './helper.ts'
+import { makeHelper, type DisposableHelper } from './helper.ts'
+import { makeInputHelper } from './input-worker.ts'
 import { createTools } from './tools.ts'
 import { resolvePython } from './python.ts'
 import { WaylandDesktop } from './desktops/wayland.ts'
@@ -94,7 +95,7 @@ export function sessionEnvironment(config: Config, env: NodeJS.ProcessEnv, compo
 }
 
 function windowLayer(compositor: Exclude<Compositor, 'portal'>, commands: LocalCommands, config: Config, helper: ReturnType<typeof makeHelper>, socketPath?: string): WindowLayer {
-  if (compositor === 'niri') return new NiriWindows(commands, config, helper, socketPath)
+  if (compositor === 'niri') return new NiriWindows(commands, config, helper, socketPath, config.niriEvents !== false)
   if (compositor === 'sway') return new SwayWindows(commands, config)
   if (compositor === 'generic') return new GenericWindows(helper)
   return new HyprlandWindows(commands, config)
@@ -113,7 +114,17 @@ async function createDesktop(kind: 'wayland' | 'x11', compositor: Compositor, co
     if (compositor === 'generic' && config.compositor === 'auto') return portal()
     throw error
   }
-  const helper = makeHelper(commands, python.command)
+  const baseHelper = makeHelper(commands, python.command)
+  const inputHelper = makeInputHelper(commands, python.command, config)
+  let inputWorker = false
+  const helper: DisposableHelper = Object.assign(async (request: object, signal: AbortSignal) => {
+    if ((request as { operation?: unknown }).operation === 'probe') {
+      const result = await baseHelper(request, signal)
+      inputWorker = (result as { inputWorker?: unknown } | null)?.inputWorker === true
+      return result
+    }
+    return inputWorker ? inputHelper(request, signal) : baseHelper(request, signal)
+  }, { dispose: () => inputHelper.dispose() })
   if (compositor === 'generic' && config.compositor === 'auto' && config.allowedAppIds.length === 0) {
     const result = await helper({ operation: 'probe', accessibility: false }, AbortSignal.any([signal, AbortSignal.timeout(config.commandTimeoutMs)]))
     if (!(result as { protocols?: Record<string, number> }).protocols?.zwlr_screencopy_manager_v1) return portal()
@@ -162,6 +173,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         const commands = new LocalCommands(runtime, config, env)
         const desktop = await createDesktop(desktopKind, compositor, config, commands, lifetime.signal, env.NIRI_SOCKET)
         backend = new DesktopBackend(commands, config, inner.attachments, desktop)
+        const activeBackend = backend
         const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(config.commandTimeoutMs)])
         await backend.initialize(signal)
         signal.throwIfAborted()
@@ -169,7 +181,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         // provider usable on older DSH releases by loading it lazily.
         if (officialCuaAvailable && inner.get('agents') !== undefined && inner.get('ptcRuntime') !== undefined && inner.get('userQuestions') !== undefined) {
           const { installLinuxCua } = await import('./cua-linux.ts')
-          await installLinuxCua(inner, { backend, config })
+          // DSH 0.4 CUA reads ctx.agents from its callbacks. Keep the outer
+          // inject list compatible with older hosts that have no agents
+          // service by installing CUA in a child that injects agents.
+          const cua = inner.inject(['agents'], async cuaContext => {
+            await installLinuxCua(cuaContext, { backend: activeBackend, config })
+          })
+          await cua.await()
         }
         for (const definition of createTools(backend)) {
           inner.effect(() => inner.tools.register(definition))

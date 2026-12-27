@@ -1,13 +1,16 @@
 """One private, read-only Wayland worker. Each request copies exactly one region."""
 from contextlib import ExitStack
+import hashlib
 import io
 import json
 import math
 import mmap
 import os
+import re
 import socket
 import struct
 import sys
+import time
 
 import desktop
 import foreign
@@ -28,6 +31,11 @@ class Identity(Exception):
 def validate(req):
     if not isinstance(req, dict) or req.get('area') not in ('window', 'output'):
         raise ValueError('Invalid capture area')
+    if 'live' in req or 'previous' in req or 'damage' in req:
+        if req.get('live') is not True or req.get('damage', True) is not True:
+            raise ValueError('Invalid live options')
+        if 'previous' in req and (not isinstance(req['previous'], str) or not re.fullmatch('[0-9a-f]{64}', req['previous'])):
+            raise ValueError('Invalid previous digest')
     if req.get('transform', 'Normal') not in ('Normal', 'Flipped180'):
         raise Unsupported
     name = req.get('output')
@@ -55,6 +63,15 @@ def check_buffer(req, fmt, width, height, stride):
     # Each edge of a fractional-scale region can round by one pixel.
     if any(abs(measured - req[key]*req['scale']) > 2 for key, measured in [('width', width), ('height', height)]):
         raise Unsupported
+
+
+def capture_key(req, layout):
+    return (req['output'], req['area'], req['x'], req['y'], req['width'], req['height'],
+            req['outputWidth'], req['outputHeight'], req.get('transform', 'Normal'), float(req['scale']), *layout)
+
+
+def elapsed_ms(start):
+    return (time.monotonic_ns() - start) // 1_000_000
 
 
 def encode(req, pixels, fmt, width, height, stride, invert):
@@ -111,15 +128,82 @@ class Source:
         self.outputs = {}
         for obj in self.registry.bind('wl_output', 4):
             obj.events.name += lambda name, obj=obj: self.outputs.update({name: obj})
-        # v1 always offers wl_shm and needs no DMA-BUF negotiation.
-        managers = self.registry.bind('zwlr_screencopy_manager_v1', 1)
+        advertised = self.registry.advertised
+        supported = next((version for kind, version in advertised.values()
+                          if kind == 'zwlr_screencopy_manager_v1'), 1)
+        self.version = min(3, supported)
+        managers = self.registry.bind('zwlr_screencopy_manager_v1', 3)
         pools = self.registry.bind('wl_shm', 1)
         if len(managers) != 1 or len(pools) != 1:
             raise Unsupported
         self.manager, self.shm = managers[0], pools[0]
+        self.cache = None
         self.registry.sync()
 
+    def close(self):
+        cache = getattr(self, 'cache', None)
+        self.cache = None
+        if cache is not None:
+            self.drop(cache)
+
+    @staticmethod
+    def drop(record):
+        if record is None or record.get('closed'):
+            return
+        record['closed'] = True
+        for item in (record['buffer'], record['pool']):
+            try:
+                item.destroy()
+            except Exception:
+                pass
+        try:
+            record['pixels'].close()
+        finally:
+            os.close(record['fd'])
+
+    def create_buffer(self, fmt, width, height, stride):
+        size = stride * height
+        fd = os.memfd_create('dsh-wayland', os.MFD_CLOEXEC)
+        try:
+            os.ftruncate(fd, size)
+            pixels = mmap.mmap(fd, size)
+        except BaseException:
+            os.close(fd)
+            raise
+        pool = buffer = None
+        try:
+            pool = self.shm.create_pool(fd, size)
+            buffer = pool.create_buffer(0, width, height, stride, fmt)
+            record = {'key': (fmt, width, height, stride), 'fd': fd, 'pixels': pixels,
+                      'pool': pool, 'buffer': buffer, 'released': False, 'closed': False}
+            try:
+                buffer.events.release += lambda: record.__setitem__('released', True)
+            except (AttributeError, TypeError):
+                # Some test doubles and older bindings do not expose release events.
+                pass
+            return record
+        except BaseException:
+            if buffer is not None:
+                buffer.destroy()
+            if pool is not None:
+                pool.destroy()
+            pixels.close()
+            os.close(fd)
+            raise
+
+    def acquire(self, fmt, width, height, stride, live):
+        key = (fmt, width, height, stride)
+        old = getattr(self, 'cache', None)
+        self.cache = None
+        if live and old is not None and old['key'] == key and old['released'] and not old['closed']:
+            old['released'] = False
+            return old, True
+        if old is not None:
+            self.drop(old)
+        return self.create_buffer(fmt, width, height, stride), False
+
     def capture(self, req):
+        start = time.monotonic_ns()
         self.registry.sync()
         if self.globals != self.registry.advertised:
             raise Identity
@@ -142,22 +226,45 @@ class Source:
                 raise Unsupported
             fmt, width, height, stride = layout[0]
             check_buffer(req, fmt, width, height, stride)
-            size = stride * height
-            fd = os.memfd_create('dsh-wayland', os.MFD_CLOEXEC)
-            cleanup.callback(os.close, fd)
-            os.ftruncate(fd, size)
-            pixels = cleanup.enter_context(mmap.mmap(fd, size))
-            pool = self.shm.create_pool(fd, size)
-            cleanup.callback(pool.destroy)
-            buffer = pool.create_buffer(0, width, height, stride, fmt)
-            cleanup.callback(buffer.destroy)
-            frame.copy(buffer)
-            self.registry.wait(lambda: done)
-            if self.globals != self.registry.advertised:
-                raise Identity
-            if done != [True] or flags not in ([0], [1]):
-                raise Unsupported
-            return encode(req, pixels, fmt, width, height, stride, flags[0])
+            live = req.get('live') is True
+            record, reused = self.acquire(fmt, width, height, stride, live)
+            try:
+                damage = live and req.get('damage') is True and bool(req.get('previous')) and getattr(self, 'version', 1) >= 2
+                if damage:
+                    frame.copy_with_damage(record['buffer'])
+                    try:
+                        self.registry.wait(lambda: done, 0.05)
+                    except TimeoutError:
+                        return {'idle': True, 'captureMs': elapsed_ms(start), 'encodeMs': 0}, b''
+                else:
+                    frame.copy(record['buffer'])
+                    self.registry.wait(lambda: done)
+                if self.globals != self.registry.advertised:
+                    raise Identity
+                if done != [True] or flags not in ([0], [1]):
+                    raise Unsupported
+                if not live:
+                    return encode(req, record['pixels'], fmt, width, height, stride, flags[0])
+                digest = hashlib.sha256(json.dumps([capture_key(req, layout[0]), flags[0]]).encode())
+                digest.update(record['pixels'])
+                header = dict(rawDigest=digest.hexdigest(), captureMs=elapsed_ms(start), encodeMs=0)
+                if reused:
+                    header['bufferReused'] = True
+                if header['rawDigest'] == req.get('previous'):
+                    header['unchanged'] = True
+                    return header, b''
+                encoding = time.monotonic_ns()
+                data = encode(req, record['pixels'], fmt, width, height, stride, flags[0])
+                header.update(bytes=len(data), encodeMs=elapsed_ms(encoding))
+                return header, data
+            finally:
+                if live and record['released'] and not record['closed']:
+                    if getattr(self, 'cache', None) is None:
+                        self.cache = record
+                    else:
+                        self.drop(record)
+                else:
+                    self.drop(record)
 
 
 def serve(reader, writer):
@@ -176,10 +283,16 @@ def serve(reader, writer):
                 if source is None:
                     import cairo  # Optional. Do not start a capture if the encoder is unavailable.
                     source = Source(*stack.enter_context(foreign.wayland_connection()))
+                    stack.callback(source.close)
                 if source.peer != expected:
                     raise Identity
-                data = source.capture(req)
-                if len(data) > req['maxBytes']:
+                if req.get('live'):
+                    header, data = source.capture(req)
+                else:
+                    data = source.capture(req)
+                    header = {'bytes': len(data)}
+                reply = json.dumps(header).encode() + b'\n'
+                if len(reply) > 256 or len(data) > req['maxBytes']:
                     raise Limit
             except (ImportError, Unsupported):
                 error = 'unsupported'
@@ -192,8 +305,9 @@ def serve(reader, writer):
                 # or compositor-specific diagnostic goes on the protocol stream.
                 error = 'failed'
             else:
-                writer.write(json.dumps({'bytes': len(data)}).encode() + b'\n')
-                writer.write(data)
+                writer.write(reply)
+                if data:
+                    writer.write(data)
                 writer.flush()
                 del data
                 continue

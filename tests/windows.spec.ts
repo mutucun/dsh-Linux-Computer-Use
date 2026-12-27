@@ -112,6 +112,90 @@ it('discards a partial niri observation on disconnect and reconnects on the next
   })
 })
 
+it('backs off repeated partial niri reads up to 30 s and resets after a complete IPC inventory', async () => {
+  let drop = true
+  await withNiri((socket, name) => {
+    if (drop && name === 'Workspaces') socket.end()
+    else socket.write(niriReply(name))
+  }, async (path, _requests, connections) => {
+    const commands = new Fixture(argv => argv[3] === 'outputs' ? {} : [])
+    const layer = new NiriWindows(commands, Config({}), vi.fn(), path)
+    const signal = AbortSignal.timeout(3_000)
+    const read = async () => (await layer.state(signal)).windows
+    vi.useFakeTimers({ toFake: ['performance'] })
+    try {
+      expect(await read()).toEqual([])
+      let attempts = 1
+      for (const delay of [250, 500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]) {
+        expect(await read()).toEqual([])
+        expect(connections.size).toBe(++attempts)
+        vi.advanceTimersByTime(delay - 1)
+        const before = commands.calls.length
+        expect(await read()).toEqual([])
+        expect(layer.stateTransport).toBe('cli')
+        expect(commands.calls.slice(before).map(argv => argv[3])).toEqual(['windows', 'workspaces', 'outputs'])
+        expect(connections.size).toBe(attempts)
+        vi.advanceTimersByTime(1)
+      }
+      drop = false
+      expect(await read()).toHaveLength(1)
+      expect(layer.stateTransport).toBe('ipc')
+      drop = true
+      expect(await read()).toEqual([])
+      drop = false
+      expect(await read()).toHaveLength(1)
+    } finally { vi.useRealTimers(); layer.dispose() }
+  })
+})
+
+it('backs off silent niri IPC timeouts without extending the wait on each CLI read', async () => {
+  let silent = true
+  await withNiri((socket, name) => {
+    if (!silent) socket.write(niriReply(name))
+  }, async (path, requests) => {
+    const commands = new Fixture(argv => argv[3] === 'outputs' ? {} : [])
+    const layer = new NiriWindows(commands, Config({ commandTimeoutMs: 100 }), vi.fn(), path)
+    const signal = AbortSignal.timeout(3_000)
+    vi.useFakeTimers({ toFake: ['performance'] })
+    try {
+      await layer.state(signal)
+      await layer.state(signal)
+      silent = false
+      vi.advanceTimersByTime(200)
+      expect((await layer.state(signal)).windows).toEqual([])
+      expect(requests).toEqual(['Windows', 'Windows'])
+      expect(commands.calls).toHaveLength(9)
+      vi.advanceTimersByTime(50)
+      expect((await layer.state(signal)).windows).toHaveLength(1)
+    } finally { vi.useRealTimers(); layer.dispose() }
+  })
+})
+
+it('does not convert a damaged niri error envelope or a caller cancellation into a backoff', async () => {
+  const controller = new AbortController()
+  let attempt = 0
+  await withNiri((socket, name) => {
+    if (name === 'Windows') {
+      attempt++
+      if (attempt === 1) { socket.end(); return }
+      if (attempt === 2) { socket.write('{"Ok":{"Windows":[]},"Err":"inconsistent"}\n'); return }
+      if (attempt === 3) { controller.abort(new Error('cancelled')); return }
+    }
+    socket.write(niriReply(name))
+  }, async path => {
+    const commands = new Fixture(argv => argv[3] === 'outputs' ? {} : [])
+    const layer = new NiriWindows(commands, Config({}), vi.fn(), path)
+    const signal = AbortSignal.timeout(3_000)
+    try {
+      await layer.state(signal)
+      await expect(layer.state(signal)).rejects.toThrow('Mismatched')
+      await expect(layer.state(controller.signal)).rejects.toThrow('cancelled')
+      expect((await layer.state(signal)).windows).toHaveLength(1)
+      expect(commands.calls).toHaveLength(3)
+    } finally { layer.dispose() }
+  })
+})
+
 it.each([['bad JSON', 'bad\n', 'Invalid'], ['wrong kind', '{"Ok":{"Outputs":{}}}\n', 'Mismatched'],
   ['truncated', '{"Ok":', 'Truncated'], ['oversize', 'x'.repeat(1025), 'maxOutputBytes']])(
   'rejects %s niri responses without falling through to another source', async (_mode, line, expected) => {
@@ -144,6 +228,21 @@ it('cancels an outstanding niri read without CLI retries and honors explicit ove
   })
 })
 
+it('does not open a niri connection after disposal races a pending socket lookup', async () => {
+  await withNiri((socket, name) => { socket.write(niriReply(name)) }, async (path, requests, connections) => {
+    const commands = new Fixture(() => { throw new Error('unexpected CLI') })
+    const layer = new NiriWindows(commands, Config({}), vi.fn(), path)
+    const signal = AbortSignal.timeout(3_000)
+    const pending = layer.state(signal)
+    layer.dispose()
+    await expect(pending).rejects.toThrow('disposed')
+    await expect(layer.state(signal)).rejects.toThrow('disposed')
+    expect(requests).toEqual([])
+    expect(connections.size).toBe(0)
+    expect(commands.calls).toEqual([])
+  })
+})
+
 it('counts niri command launches across fallback and persistent transports with the same calls', async () => {
   await withNiri((socket, name) => { socket.write(niriReply(name)) }, async (path, requests, connections) => {
     for (const native of [false, true]) {
@@ -170,7 +269,7 @@ it('counts niri command launches across fallback and persistent transports with 
       const windows = new NiriWindows(commands, config, helper, path)
       const desktop = new WaylandDesktop(commands, config, helper, windows, () => {
         launches++
-        return { capture: async () => Buffer.from('fixture'), close: async () => {} }
+        return { capture: async () => ({ png: Buffer.from('fixture') }), close: async () => {} }
       })
       const store = { saveImage: async () => ({ attachmentId: 'fixture', width: 640, height: 480 }) } as unknown as AttachmentStore
       const backend = new DesktopBackend(commands, config, store, desktop)

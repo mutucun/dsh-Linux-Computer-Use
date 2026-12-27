@@ -29,7 +29,7 @@ A native Linux Computer Use provider for [DeepSeek Harness](https://github.com/d
 - **One plugin, six desktop paths.** `compositor: auto` detects niri, Sway and Hyprland first, then GNOME/KDE portals, then generic Wayland.
 - **Official DSH CUA provider.** `cua.listApps()`, `getApp()`, `getWindows()`, `getScreenshot()`, accessibility trees and typed input share DSH's authorization and Agent lifecycle.
 - **Safety by default.** Read-only until you opt in, input requires a fresh foreground screenshot, and each `snapshotId` is single-use.
-- **Test coverage.** The standard checks include 110 TypeScript tests and 43 Python tests. Separate acceptance scripts cover niri, Sway, generic Wayland, Hyprland and X11.
+- **Test coverage.** The standard checks include 135 TypeScript tests and 52 Python tests. Separate acceptance scripts cover niri, Sway, generic Wayland, Hyprland and X11.
 - **MIT, with upstream credit.** The niri foundation comes from [stevessr/dsh-niri](https://github.com/stevessr/dsh-niri/tree/2fa34ea7b97059b10c115b4a69194d5c53b9d2f2) under the MIT license.
 
 ## Install
@@ -42,7 +42,7 @@ Install the packages for the desktop session once. Native Wayland needs:
 sudo pacman -S --needed niri grim wtype python-gobject at-spi2-core
 ```
 
-On v0.12.0, niri reuses a read-only IPC connection. With `pycairo` available in the helper interpreter, `waylandCapture: auto` tries a persistent screencopy worker and sends PNG frames through a pipe. Keep `grim` installed for fallback. For the previous transport, set `niriIpc: false` and `waylandCapture: grim`. See [configuration](docs/configuration.md).
+On v0.13.0, niri reuses a read-only IPC connection and its event stream. With `pycairo` available in the helper interpreter, `waylandCapture: auto` tries a persistent screencopy worker that hashes raw frames before PNG encoding and reuses its shared-memory buffer. Keep `grim` installed for fallback. For the previous transport, set `niriIpc: false` and `waylandCapture: grim`. See [configuration](docs/configuration.md).
 
 X11 needs `xdotool`, ImageMagick `import` and `xrandr`. GNOME, KDE and Wayland desktops without wlroots input protocols use `xdg-desktop-portal`, PipeWire, GStreamer and `python-gobject`. The first portal capture or input request opens a system consent dialog.
 
@@ -59,8 +59,8 @@ dsh plugin --profile web add dsh-linux-computer-use
 Or download the release tarball and install it from the directory that contains it:
 
 ```sh
-curl -fLO https://github.com/mutucun/dsh-Linux-Computer-Use/releases/download/v0.12.0/dsh-linux-computer-use-0.12.0.tgz
-dsh plugin --profile web add "$PWD/dsh-linux-computer-use-0.12.0.tgz"
+curl -fLO https://github.com/mutucun/dsh-Linux-Computer-Use/releases/download/v0.13.0/dsh-linux-computer-use-0.13.0.tgz
+dsh plugin --profile web add "$PWD/dsh-linux-computer-use-0.13.0.tgz"
 ```
 
 You can also install it from [dsh-market](https://github.com/dsh-market/dsh-market): open **Plugins → Discover** and search for `dsh-Linux-Computer-Use`. To build the tarball from source, run `pnpm install --frozen-lockfile` and `pnpm pack --pack-destination .`.

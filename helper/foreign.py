@@ -174,8 +174,8 @@ def protocol_registry(connection, wayland):
 
     display.events.delete_id += release
 
-    def wait(done):
-        deadline = time.monotonic() + 3
+    def wait(done, timeout=3):
+        deadline = time.monotonic() + timeout
         while not done():
             if time.monotonic() >= deadline:
                 raise TimeoutError('Wayland display did not respond')

@@ -37,6 +37,6 @@ desktop.ts          Desktop 接缝：initialize / state / windowAction
 
 ## 连接与采集生命周期
 
-- [niri IPC](https://niri-wm.github.io/niri/IPC.html) 每次按顺序请求 `Windows`、`Workspaces` 和 `Outputs`。复用连接，每轮重新取值。只有读请求允许回退到 CLI，窗口动作仍通过已有的受限助手派发一次。
-- [wlr-screencopy](https://wayland.app/protocols/wlr-screencopy-unstable-v1) 按需复制下一帧。常驻助手复用 Wayland 连接，用 `wl_shm` 接收图像，将 PNG 以长度头和二进制帧送回宿主。每次请求释放显示缓冲区，空闲 30 秒后关闭助手。原生路径保留 PNG 编码和管道复制。
-- 实时刷新沿用桌面队列。停止会话会撤销该会话的快照，已启动的采集助手可以继续为其他请求服务。插件卸载会取消任务、关闭 IPC 并等待助手退出。
+- [niri IPC](https://niri-wm.github.io/niri/IPC.html) 每次按顺序请求 `Windows`、`Workspaces` 和 `Outputs`。复用连接，每轮重新取值；连续失败或超时后按上限退避，完整成功读取后清零。事件流只发出刷新提示，不承载状态或输入授权。只有读请求允许回退到 CLI，窗口动作仍通过已有的受限助手派发一次。
+- [wlr-screencopy](https://wayland.app/protocols/wlr-screencopy-unstable-v1) 按需复制下一帧。常驻助手复用 Wayland 连接和已释放的 `wl_shm` 缓冲区，实时帧先比较原始像素摘要再决定是否 PNG 编码；后台的 `copy_with_damage` 探测超时回退完整采集。普通截图仍返回 PNG 长度头加二进制帧，空闲 30 秒后关闭助手。
+- 常驻 Wayland 输入助手只在 `probe` 声明支持时使用，复用一个私有连接；启动失败在发送前回退一次型助手，任何已发送的输入都不重放。实时刷新沿用桌面队列，停止会话会撤销该会话的快照。

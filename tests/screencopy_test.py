@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import struct
 import sys
 from types import SimpleNamespace
 import unittest
@@ -24,6 +25,53 @@ class Event:
         return self
 
 
+class Display:
+    """Deliver a fresh synthetic layout, copy and completion for each frame."""
+
+    def __init__(self):
+        self.layout = (1, 20, 10, 80)
+        self.invert = 0
+        self.release = False
+        self.frames = []
+        self.pools = []
+        output = SimpleNamespace(events=SimpleNamespace(name=Event()))
+        manager = Mock()
+        manager.capture_output_region.side_effect = manager.capture_output.side_effect = self.start
+        shm = Mock()
+        shm.create_pool.side_effect = self.pool
+        objects = {'wl_output': output, 'wl_shm': shm, 'zwlr_screencopy_manager_v1': manager}
+        self.registry = SimpleNamespace(bind=lambda kind, version: [objects[kind]], advertised={}, wait=self.wait,
+                                        sync=lambda: (output.events.name.emit('fixture'), output.events.name.emit('other')))
+        connection = Mock()
+        connection._socket._socket.getsockopt.return_value = struct.pack('3i', 1, 2, 3)
+        with patch.object(sc.foreign, 'protocol_registry', return_value=self.registry):
+            self.source = sc.Source(connection, None)
+
+    def start(self, *args):
+        events = SimpleNamespace(**{k: Event() for k in ('buffer', 'flags', 'ready', 'failed')})
+        self.frames.append(Mock(events=events))
+        return self.frames[-1]
+
+    def pool(self, fd, size):
+        pool = Mock(fd=fd)
+        pool.create_buffer.return_value.events = SimpleNamespace(release=Event())
+        self.pools.append(pool)
+        return pool
+
+    def wait(self, done, timeout=None):
+        frame = self.frames[-1]
+        if not (frame.copy.called or frame.copy_with_damage.called):
+            frame.events.buffer.emit(*self.layout)
+        else:
+            if getattr(self, 'damage_timeout', False):
+                raise TimeoutError('no damage ready')
+            if self.release:
+                frame.copy.call_args.args[0].events.release.emit()
+            frame.events.flags.emit(self.invert)
+            frame.events.ready.emit()
+        assert done()
+
+
 class ScreencopyTests(unittest.TestCase):
     def test_rejects_invalid_regions_and_noninteger_extents(self):
         sc.validate(request())
@@ -31,6 +79,113 @@ class ScreencopyTests(unittest.TestCase):
                        dict(height=True), dict(scale=float('nan')), dict(maxBytes=0), dict(area='other')]:
             with self.subTest(fields=change), self.assertRaises(ValueError):
                 sc.validate(request(**change))
+
+    def test_live_options_require_explicit_opt_in_and_a_strict_digest(self):
+        digest = 'a3' * 32
+        sc.validate(request(live=True, previous=digest, damage=True))
+        sc.validate(request(live=True, damage=True))  # No baseline, use a regular copy.
+        invalid = [dict(live=1), dict(live=False), dict(previous=digest), dict(damage=True),
+                   dict(live=True, damage=1), dict(live=True, damage='true')]
+        for previous in (None, 42, [], '', digest[:-1], digest + '\n', digest.upper(), 'z' * 64):
+            invalid.append(dict(live=True, previous=previous))
+        for options in invalid:
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                sc.validate(request(**options))
+
+    def test_unchanged_live_frame_still_copies_but_skips_encoding(self):
+        display = Display()
+        with patch.object(sc, 'encode', return_value=b'fixture') as encode:
+            header, data = display.source.capture(request(live=True))
+            self.assertEqual(data, b'fixture')
+            digest = header['rawDigest']
+            self.assertRegex(digest, r'^[0-9a-f]{64}$')
+            self.assertGreaterEqual(header['captureMs'], 0)
+            self.assertGreaterEqual(header['encodeMs'], 0)
+            same, data = display.source.capture(request(live=True, previous=digest))
+            self.assertIs(same['unchanged'], True)
+            self.assertEqual((same['rawDigest'], same['encodeMs'], data), (digest, 0, b''))
+            encode.assert_called_once()
+            self.assertEqual(len(display.frames), 2)
+            for frame in display.frames:
+                frame.copy.assert_called_once()
+                frame.destroy.assert_called_once()
+            # Without an explicit previous digest, a fresh PNG is required.
+            self.assertEqual(display.source.capture(request(live=True))[1], b'fixture')
+            self.assertEqual(encode.call_count, 2)
+
+    def test_live_digest_binds_geometry_format_and_direction(self):
+        display = Display()
+        with patch.object(sc, 'encode', return_value=b'fixture'):
+            capture = display.source.capture
+            header, _ = capture(request(live=True))
+            baseline = request(live=True, previous=header['rawDigest'])
+            self.assertTrue(capture(dict(baseline, transform='Normal'))[0]['unchanged'])
+            for change in [dict(output='other'), dict(x=1), dict(y=5), dict(width=15), dict(height=9),
+                           dict(outputWidth=81), dict(outputHeight=61), dict(scale=1.2), dict(transform='Flipped180')]:
+                with self.subTest(change=change):
+                    self.assertEqual(capture(dict(baseline, **change))[1], b'fixture')
+            for layout, flag in [((1, 20, 10, 80), 1), ((0, 20, 10, 80), 0), ((1, 19, 10, 80), 0)]:
+                display.layout, display.invert = layout, flag
+                with self.subTest(layout=layout, flag=flag):
+                    self.assertEqual(capture(baseline)[1], b'fixture')
+
+    def test_live_and_old_replies_can_share_a_channel(self):
+        display = Display()
+        output = io.BytesIO()
+        with patch.dict(sys.modules, {'cairo': Mock()}), patch.object(sc, 'encode', return_value=b'a\nb'), \
+                patch.object(sc.desktop, 'same_compositor', return_value=display.source.peer), \
+                patch.object(sc.foreign, 'wayland_connection', return_value=nullcontext((None, None))), \
+                patch.object(sc, 'Source', return_value=display.source):
+            header, _ = display.source.capture(request(live=True))
+            rows = [request(live=True), request(live=True, previous=header['rawDigest']), request()]
+            sc.serve(io.BytesIO(b''.join(json.dumps(row).encode() + b'\n' for row in rows)), output)
+        output.seek(0)
+        line = output.readline()
+        self.assertLessEqual(len(line), 256)
+        self.assertEqual(set(json.loads(line)), {'bytes', 'rawDigest', 'captureMs', 'encodeMs'})
+        self.assertEqual(output.read(3), b'a\nb')
+        line = output.readline()
+        self.assertLessEqual(len(line), 256)
+        self.assertEqual(set(json.loads(line)), {'unchanged', 'rawDigest', 'captureMs', 'encodeMs'})
+        self.assertEqual(json.loads(output.readline()), {'bytes': 3})
+        self.assertEqual(output.read(), b'a\nb')
+
+    def test_only_one_released_matching_buffer_is_kept_until_close(self):
+        display = Display()
+        display.release = True
+        with patch.object(sc, 'encode', return_value=b'fixture') as encode:
+            capture = display.source.capture
+            capture(request(live=True))
+            first = encode.call_args.args[1]
+            header, _ = capture(request(live=True))
+            self.assertIs(header['bufferReused'], True)
+            self.assertIs(encode.call_args.args[1], first)
+            self.assertFalse(first.closed)
+            self.assertEqual(len(display.pools), 1)
+            display.layout = (1, 20, 10, 96)
+            header, _ = capture(request(live=True))
+            self.assertNotIn('bufferReused', header)
+            self.assertTrue(first.closed)
+            self.assertEqual(len(display.pools), 2)
+            display.source.close()
+            display.source.close()
+            self.assertTrue(encode.call_args.args[1].closed)
+        for pool in display.pools:
+            pool.destroy.assert_called_once()
+            pool.create_buffer.return_value.destroy.assert_called_once()
+            with self.assertRaises(OSError):
+                os.fstat(pool.fd)
+
+    def test_damage_timeout_returns_idle_without_encoding(self):
+        display = Display()
+        display.damage_timeout = True
+        display.source.version = 3
+        with patch.object(sc, 'encode', return_value=b'fixture') as encode:
+            header, data = display.source.capture(request(live=True, previous='a' * 64, damage=True))
+            self.assertEqual(header['idle'], True)
+            self.assertEqual(data, b'')
+            encode.assert_not_called()
+        self.assertTrue(display.frames[0].copy_with_damage.called)
 
     def test_validates_format_stride_and_memory_before_allocation(self):
         sc.check_buffer(request(), 1, 20, 10, 96)

@@ -39,7 +39,7 @@ function fixture(options: Partial<Config> = {}) {
   const saveImage = vi.fn(async ({ data }: { data: Buffer }) => ({ attachmentId: data.toString(), width: 800, height: 600,
     mediaType: 'image/png', bytes: data.length }))
   const backend = new DesktopBackend({ run: vi.fn() }, config, { saveImage } as unknown as AttachmentStore, desktop)
-  return { backend, live: backend.live, output, capture, saveImage, type, owner: {}, signal: new AbortController().signal }
+  return { backend, live: backend.live, desktop, output, capture, saveImage, type, owner: {}, signal: new AbortController().signal }
 }
 
 it('reuses the stored attachment only for identical captures within one live session', async () => {
@@ -127,6 +127,51 @@ it('reports failed refreshes, retires the last snapshot and recovers with a new 
     expect(fresh.data.frameId).not.toBe(data.frameId)
     await live.stop(data.sessionId, owner)
     await expect(backend.input(SnapshotId.parse(fresh.data.snapshotId), action, owner, signal)).rejects.toThrow('snapshotId')
+  } finally { await backend.dispose() }
+})
+
+it.each([
+  { kind: 'drag', x: 10, y: 20, toX: 30 },
+  { kind: 'drag', x: 10, y: 20, toX: 800, toY: 10 },
+  { kind: 'click', x: -1, y: 10 },
+  { kind: 'scroll', x: 2, y: 2 },
+  { kind: 'text', text: 'x'.repeat(101) },
+  { kind: 'text', text: 'abc\0def' },
+])('preflights later invalid inputs before dispatching any part of a batch (%#)', async action => {
+  const { backend, live, type, owner, signal, capture } = fixture()
+  const tool = createTools(backend).find(t => t.name === 'computer_session_action')!
+  try {
+    const { data } = await live.start(7, 'window', owner, signal)
+    const first = { kind: 'text' as const, text: 'first' }
+    const args = { sessionId: data.sessionId, frameId: data.frameId, actions: [first, action] }
+    const result = tool.execute(args, { agent: owner, signal } as any)
+    await expect(result).rejects.toMatchObject({ progress: { failedStep: 2, phase: 'preflight', dispatched: 0 } })
+    expect(type).not.toHaveBeenCalled()
+    expect(capture).toHaveBeenCalledOnce()
+    await live.action(data.sessionId, data.frameId, [first], owner, signal)
+    expect(type).toHaveBeenCalledOnce()
+  } finally { await backend.dispose() }
+})
+
+it.each(['dispatch', 'refresh'] as const)('reports acknowledged inputs on %s failure and permits explicit observation', async phase => {
+  const { backend, live, capture, type, owner, signal } = fixture()
+  const tool = createTools(backend).find(t => t.name === 'computer_session_frame')!
+  const actions = ['alpha', 'bravo', 'charlie'].map(text => ({ kind: 'text' as const, text }))
+  try {
+    const { data } = await live.start(7, 'window', owner, signal)
+    if (phase === 'dispatch') type.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('delivery unclear'))
+    else capture.mockResolvedValueOnce(Buffer.from('next')).mockRejectedValueOnce(new Error('refresh failed'))
+    const progress = { failedStep: 2, phase, total: 3, dispatched: phase === 'dispatch' ? 1 : 2 }
+    await expect(live.action(data.sessionId, data.frameId, actions, owner, signal)).rejects.toMatchObject({
+      progress, message: expect.stringContaining('step 2/3'),
+    })
+    await expect(live.frame(data.sessionId, owner, signal)).rejects.toThrow('Do not replay')
+    const args = { sessionId: data.sessionId, refresh: true, includeStats: true }
+    const read = (agent: object) => tool.execute(args, { signal, agent } as any)
+    await expect(read({})).rejects.toThrow('foreign')
+    await expect(read(owner)).resolves.toMatchObject({ data: { frameId: expect.not.stringMatching(data.frameId), stats: { lastBatchFailure: progress } } })
+    await expect(live.action(data.sessionId, data.frameId, actions, owner, signal)).rejects.toThrow('expired')
+    expect(type).toHaveBeenCalledTimes(2)
   } finally { await backend.dispose() }
 })
 
@@ -228,6 +273,27 @@ it('limits frame age even before a scheduled refresh and reports stats only to t
   } finally { await backend.dispose() }
 })
 
+it.each([100, 20])('does not recapture or count an old tick %i ms after a foreground read starts', async remaining => {
+  vi.useFakeTimers()
+  const { backend, live, capture, owner, signal } = fixture({ snapshotTtlMs: 30_000 })
+  try {
+    const { data } = await live.start(7, 'window', owner, signal)
+    await vi.advanceTimersByTimeAsync(6500 - remaining)
+    const before = capture.mock.calls.length
+    capture.mockImplementationOnce(async () => {
+      await new Promise(resolve => setTimeout(resolve, 57))
+      return Buffer.from('same image')
+    })
+    const request = backend.queue.run(signal, s => live.frame(data.sessionId, owner, s))
+    await vi.advanceTimersByTimeAsync(remaining + 60)
+    await request
+    expect(capture).toHaveBeenCalledTimes(before + 1)
+    expect(live.stats(data.sessionId, owner).droppedFrames).toBe(0)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(capture).toHaveBeenCalledTimes(before + 2)
+  } finally { await backend.dispose() }
+})
+
 it('backs off after identical frames and speeds up after input', async () => {
   vi.useFakeTimers()
   const { backend, live, capture, owner, signal } = fixture({ snapshotTtlMs: 30_000 })
@@ -255,6 +321,41 @@ it('enforces frame age for ordinary input using a live snapshot even at a fixed 
     await vi.advanceTimersByTimeAsync(4_790)
     expect(capture).toHaveBeenCalledTimes(11)
     expect(live.stats(data.sessionId, owner).intervalMs).toBe(500)
+  } finally { await backend.dispose() }
+})
+
+it('checks every intermediate frame without storing it and preserves scaled coordinates', async () => {
+  const { backend, live, desktop, capture, saveImage, owner, signal } = fixture()
+  const pointer = vi.fn(async () => {})
+  desktop.pointer = pointer
+  saveImage.mockImplementation(async () => ({ attachmentId: 'small', mediaType: 'image/png', bytes: 1, width: 400, height: 300 }))
+  try {
+    const { data } = await live.start(7, 'window', owner, signal)
+    const result = await live.action(data.sessionId, data.frameId, [
+      { kind: 'text', text: 'one' },
+      { kind: 'click', x: 200, y: 150, axis: 'vertical', button: 'left' },
+      { kind: 'text', text: 'two' },
+    ], owner, signal)
+    expect(pointer).toHaveBeenCalledWith(expect.objectContaining({ point: { x: 400, y: 300 } }), expect.anything(), expect.anything())
+    expect(capture).toHaveBeenCalledTimes(4)
+    expect(saveImage).toHaveBeenCalledTimes(2)
+    expect(result.frame.data.frameId).not.toBe(data.frameId)
+    expect(live.stats(data.sessionId, owner)).toMatchObject({ frames: 4, intermediateFrames: 2, attachmentSaves: 2, actions: 3 })
+  } finally { await backend.dispose() }
+})
+
+it('stops a batch when its coordinate space changes between actions', async () => {
+  const { backend, live, output, type, saveImage, owner, signal } = fixture()
+  try {
+    const { data } = await live.start(7, 'window', owner, signal)
+    type.mockImplementationOnce(async () => { output.scale = 2 })
+    const actions = ['first','second'].map(text => ({ kind: 'text' as const, text }))
+    await expect(live.action(data.sessionId, data.frameId, actions, owner, signal)).rejects.toMatchObject({
+      progress: { failedStep: 1, phase: 'refresh', dispatched: 1 },
+    })
+    expect(type).toHaveBeenCalledOnce()
+    expect(saveImage).toHaveBeenCalledOnce()
+    await expect(live.frame(data.sessionId, owner, signal, true)).resolves.toHaveProperty('image')
   } finally { await backend.dispose() }
 })
 

@@ -10,6 +10,7 @@ These settings belong to the `computer-use-archlinux` Cordis entry. `readOnly` c
 | `compositor` | `auto` | `auto` detects niri, Sway, Hyprland, a desktop portal or generic Wayland; also accepts `generic` and `portal` |
 | `niriCommand` / `swayCommand` / `hyprctlCommand` | `niri` / `swaymsg` / `hyprctl` | Compositor IPC clients; PATH names or absolute paths, never shell fragments |
 | `niriIpc` | `true` | Reuse a read-only niri socket. A custom `niriCommand` or `false` selects CLI reads. |
+| `niriEvents` | `true` | Subscribe to the niri event stream for live-refresh hints. Hints never authorize input; set `false` to disable. |
 | `waylandCapture` | `auto` | `auto` tries a persistent Wayland worker. `grim` forces the CLI. `screencopy` requires native capture. |
 | `grimCommand` / `wtypeCommand` | `grim` / `wtype` | Native Wayland capture and keyboard tools |
 | `xdotoolCommand` / `xpropCommand` / `xrandrCommand` / `importCommand` | `xdotool` / `xprop` / `xrandr` / `import` | X11 inventory, input and capture commands |
@@ -33,7 +34,7 @@ These settings belong to the `computer-use-archlinux` Cordis entry. `readOnly` c
 | `maxSnapshots` | `16` | In-memory observation capabilities; oldest evicted first |
 | `snapshotTtlMs` | `30000` | Capability lifetime from observation completion |
 | `liveMaxFrameAgeMs` | `1500` | Maximum live observation age before a fresh check, 50–30000 ms. A missed refresh also triggers a check. |
-| `liveAdaptiveRefresh` | `true` | Slow down on unchanged frames and speed up after changes. Set `false` to keep the 500 ms interval. |
+| `liveAdaptiveRefresh` | `true` | Slow down on unchanged frames and speed up after changes. Set `false` to keep the 500 ms interval. Active reads and actions reset the timer; intermediate batch frames are not saved as attachments. |
 | `maxPendingCalls` | `32` | Running plus queued calls; overflow rejects |
 | `maxTreeNodes` | `256` | Bounded accessibility traversal; result reports truncation |
 | `maxTreeDepth` | `12` | Maximum accessibility path depth |
@@ -50,3 +51,5 @@ The native Wayland worker uses `python-wayland` and `pycairo` in the selected Py
 `auto` uses `grim -s 1` for custom `grimCommand` settings, other transforms or fractional logical extents. If the worker is unavailable, it falls back to `grim` for 30 seconds before retrying. Cancellation, identity changes, invalid payloads and size violations fail the current request. The native worker limits the shared buffer and encoded reply to 128 MiB each, with `maxImageBytes` also applied to the PNG. X11 uses ImageMagick `import`. Portal screenshots use PipeWire and GStreamer.
 
 The plugin rechecks window geometry and focus for input. Ordinary tools use stored-image pixels. The official CUA host converts to window units before native dispatch. Output-local logical coordinates are inverse-transformed before virtual-pointer input.
+
+For a live session, the native worker compares a SHA-256 of the raw frame before PNG encoding and reuses the last attachment when it is unchanged. Shared-memory buffers are reused only after the compositor releases them; a background `copy_with_damage` probe may return idle and falls back to a full live capture. Portal pointer and keyboard notifications use the D-Bus `(oa{sv}iu)` argument signature. On DSH 0.4 hosts the official CUA is installed through an `agents`-injected child context while older hosts without `agents` keep the legacy tools.

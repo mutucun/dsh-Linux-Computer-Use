@@ -6,38 +6,54 @@ import type { Helper } from '../helper.ts'
 import { Output, Window, Workspace, type DesktopState } from '../state.ts'
 import { helperAction, type WindowLayer, type WindowRequest } from '../windows.ts'
 import { IpcUnavailable, NiriIpc, type InventoryQuery } from './niri-ipc.ts'
+import { NiriEvents } from './niri-events.ts'
 
 /** niri reports logical geometry directly, so state parsing is shared verbatim. */
 export class NiriWindows implements WindowLayer {
   readonly name = 'niri'
   private readonly ipc?: NiriIpc
-  private disposed = false
+  private readonly events?: NiriEvents
+  private retryAt = 0
+  private retryDelay = 0
+  private readonly lifetime = new AbortController()
   stateTransport: 'ipc' | 'cli' = 'cli'
-  constructor(private readonly commands: Commands, private readonly config: Config, private readonly helper: Helper, socketPath?: string) {
+  constructor(private readonly commands: Commands, private readonly config: Config, private readonly helper: Helper, socketPath?: string, eventsEnabled = false) {
     if (socketPath && config.niriIpc !== false && config.niriCommand === 'niri') this.ipc = new NiriIpc(socketPath, config.maxOutputBytes)
+    if (socketPath && this.ipc && eventsEnabled) this.events = new NiriEvents(socketPath, config.maxOutputBytes)
+  }
+
+  watchChanges(notify: () => void): () => void {
+    return this.events?.subscribe(notify) ?? (() => {})
   }
 
   async state(signal: AbortSignal): Promise<DesktopState> {
     signal.throwIfAborted()
-    if (this.disposed) throw new Error('niri window layer disposed')
+    this.lifetime.signal.throwIfAborted()
     const ipc = this.ipc
-    if (ipc) {
+    if (ipc && performance.now() >= this.retryAt) {
       const timeout = AbortSignal.timeout(Math.min(1_500, this.config.commandTimeoutMs))
-      const budget = AbortSignal.any([signal, timeout])
+      const budget = AbortSignal.any([signal, this.lifetime.signal, timeout])
       try {
         await ipc.connect(budget)
         const state = await this.inventory(name => ipc.query(name, budget))
+        budget.throwIfAborted()
+        this.retryAt = this.retryDelay = 0
         this.stateTransport = 'ipc'
         return state
       } catch (error) {
         ipc.close()
         signal.throwIfAborted()
-        if (this.disposed || (!(error instanceof IpcUnavailable) && !timeout.aborted)) throw error
-        // Discard the entire observation if any part lost the connection.
+        this.lifetime.signal.throwIfAborted()
+        const timedOut = timeout.aborted && error === timeout.reason
+        if (!(error instanceof IpcUnavailable) && !timedOut) throw error
+        // Try the next read immediately on a single drop. Only a full inventory resets the delay.
+        this.retryAt = performance.now() + this.retryDelay
+        this.retryDelay = Math.min(30_000, this.retryDelay * 2 || 250)
       }
     }
     this.stateTransport = 'cli'
-    return this.inventory(async name => JSON.parse(await this.commands.run([this.config.niriCommand, 'msg', '--json', name.toLowerCase()], signal)))
+    const cli = AbortSignal.any([signal, this.lifetime.signal])
+    return this.inventory(async name => JSON.parse(await this.commands.run([this.config.niriCommand, 'msg', '--json', name.toLowerCase()], cli)))
   }
 
   private async inventory(query: (name: InventoryQuery) => Promise<unknown>): Promise<DesktopState> {
@@ -48,7 +64,11 @@ export class NiriWindows implements WindowLayer {
     }
   }
 
-  dispose() { this.disposed = true; this.ipc?.close() }
+  dispose() {
+    this.lifetime.abort(new Error('niri window layer disposed'))
+    this.events?.dispose()
+    this.ipc?.close()
+  }
 
   async initialize(signal: AbortSignal): Promise<void> {
     z.object({ cli: z.string(), compositor: z.string() })

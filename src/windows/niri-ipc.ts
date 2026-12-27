@@ -6,6 +6,18 @@ import { isAbsolute } from 'node:path'
 export type InventoryQuery = 'Windows' | 'Workspaces' | 'Outputs'
 export class IpcUnavailable extends Error {}
 
+function isVariant(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === 1
+}
+
+export function parseNiriMessage(line: Buffer) {
+  let message: unknown
+  try { message = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(line)) }
+  catch { throw new Error('Invalid niri IPC JSON') }
+  if (!isVariant(message)) throw new Error('Mismatched niri IPC reply')
+  return message
+}
+
 /** One reader per desktop queue. Only inventory reads can use this transport. */
 export class NiriIpc {
   private socket?: Socket
@@ -55,7 +67,7 @@ export class NiriIpc {
     const socket = this.socket
     if (!socket || socket.destroyed) throw new IpcUnavailable('niri IPC closed')
     if (this.pending) throw new Error('Overlapping niri IPC requests')
-    const cancel = () => this.close(new Error('niri IPC cancelled'))
+    const cancel = () => this.close(signal.reason)
     signal.addEventListener('abort', cancel, { once: true })
     try {
       const line = await new Promise<Buffer>((resolve, reject) => {
@@ -63,12 +75,10 @@ export class NiriIpc {
         socket.write(JSON.stringify(name) + '\n')
       })
       signal.throwIfAborted()
-      let reply
-      try { reply = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(line)) }
-      catch { throw new Error('Invalid niri IPC JSON') }
-      if (typeof reply?.Err === 'string') throw new IpcUnavailable('niri IPC query unsupported')
-      if (!reply?.Ok || !Object.hasOwn(reply.Ok, name)) throw new Error('Mismatched niri IPC reply')
-      return reply.Ok[name]
+      const { Ok, Err } = parseNiriMessage(line)
+      if (typeof Err === 'string') throw new IpcUnavailable('niri IPC query unsupported')
+      if (!isVariant(Ok) || !Object.hasOwn(Ok, name)) throw new Error('Mismatched niri IPC reply')
+      return Ok[name]
     } finally { signal.removeEventListener('abort', cancel) }
   }
 

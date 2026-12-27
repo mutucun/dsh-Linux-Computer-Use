@@ -18,6 +18,7 @@ export interface Config {
   allowOutputInput: boolean
   niriCommand: string
   niriIpc: boolean
+  niriEvents: boolean
   swayCommand: string
   hyprctlCommand: string
   grimCommand: string
@@ -67,6 +68,7 @@ export const Config: any = s.object({ // eslint-disable-line @typescript-eslint/
   allowOutputInput: s.boolean().default(false),
   niriCommand: command('niri'),
   niriIpc: s.boolean().default(true),
+  niriEvents: s.boolean().default(true),
   swayCommand: command('swaymsg'),
   hyprctlCommand: command('hyprctl'),
   grimCommand: command('grim'),

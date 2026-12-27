@@ -1,6 +1,6 @@
 {
   "name": "dsh-linux-computer-use",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "Computer Use for DeepSeek Harness on Linux desktops.",
   "type": "module",
   "license": "MIT",
@@ -48,7 +48,7 @@
   ],
   "engines": {
     "node": ">=24",
-    "dsh": ">=0.3.0-rc.4 <0.4.0"
+    "dsh": ">=0.3.0-rc.4 <0.5.0"
   },
   "os": [
     "linux"
@@ -63,7 +63,8 @@
     },
     "compatibility": {
       "dshReleases": {
-        "0.3.0-rc.4": "compatible"
+        "0.3.0-rc.4": "compatible",
+        "0.4.0-rc.1": "compatible"
       }
     }
   },
@@ -71,7 +72,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.test.json",
     "lint": "oxlint src tests",
-    "test": "pnpm build && vitest run tests/unit.spec.ts tests/python.spec.ts tests/windows.spec.ts tests/x11.spec.ts tests/cua-linux.spec.ts tests/live-session.spec.ts tests/module-load.spec.ts tests/plugin.spec.ts",
+    "test": "pnpm build && vitest run tests/unit.spec.ts tests/python.spec.ts tests/windows.spec.ts tests/x11.spec.ts tests/cua-linux.spec.ts tests/live-session.spec.ts tests/module-load.spec.ts tests/plugin.spec.ts tests/cua-injection.spec.ts tests/input-worker.spec.ts tests/niri-events.spec.ts tests/screencopy-live.spec.ts",
     "test:helper": "python3 -m unittest discover -s tests -p '*_test.py'",
     "test:desktop": "pnpm build && vitest run tests/desktop.spec.ts",
     "prepack": "pnpm build"

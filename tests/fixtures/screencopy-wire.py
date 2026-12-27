@@ -22,7 +22,7 @@ def string(name):
     return struct.pack('I', len(data)) + data.ljust((len(data)+3) & ~3, b'\0')
 
 
-def serve_peer(listener, output, size, transform):
+def serve_peer(listener, output, size, transform, alternate_flags=True):
     # same_compositor first opens a credential-only connection.
     with listener.accept()[0] as probe:
         probe.settimeout(3)
@@ -80,7 +80,7 @@ def serve_peer(listener, output, size, transform):
                 objects[args[0]] = 'buffer'
             elif kind == 'frame' and opcode == 0:
                 assert objects[args[0]] == 'buffer'
-                send(obj, 1, (len(areas) - 1) % 2)
+                send(obj, 1, (len(areas) - 1) % 2 if alternate_flags else 0)
                 send(obj, 2, 0, 1, 0)
             elif (kind, opcode) in [('pool', 1), ('buffer', 0), ('frame', 1)]:
                 del objects[obj]
@@ -119,6 +119,45 @@ def check(output, size, transform, region):
         print(f'OK: {output} {w}x{h} region and {ow}x{oh} output on one synthetic connection, two SHM descriptors')
 
 
+def check_live(output, size, transform, region):
+    """Two live window requests on one connection; the second must skip PNG encoding."""
+    import re
+    import subprocess
+    with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(Path(root) / 'mock-socket'))
+        listener.listen(8)
+        listener.settimeout(5)
+        env = dict(XDG_RUNTIME_DIR=root, WAYLAND_DISPLAY='mock-socket', LANG='C.UTF-8', PATH=os.environ['PATH'])
+        x, y, w, h = region
+        ow, oh = size
+        options = dict(output=output, outputWidth=ow, outputHeight=oh, scale=1, maxBytes=65536, live=True)
+        if transform == 6:
+            options['transform'] = 'Flipped180'
+        first = dict(area='window', x=x, y=y, width=w, height=h, **options)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            peer = pool.submit(serve_peer, listener, output, size, transform, False)
+            p = subprocess.Popen([sys.executable, '-B', '-u', str(WORKER)], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+            try:
+                p.stdin.write(json.dumps(first).encode() + b'\n'); p.stdin.flush()
+                header = json.loads(p.stdout.readline())
+                assert re.fullmatch('[0-9a-f]{64}', header.get('rawDigest', '')) and 'bytes' in header, header
+                p.stdout.read(header['bytes'])
+                digest = header['rawDigest']
+                p.stdin.write(json.dumps(dict(first, previous=digest)).encode() + b'\n'); p.stdin.flush()
+                second = json.loads(p.stdout.readline())
+                assert second.get('unchanged') is True and second.get('encodeMs') == 0, second
+                p.stdin.close(); p.wait(5)
+                assert p.returncode == 0, p.stderr.read()[-250:]
+            finally:
+                if p.poll() is None:
+                    p.kill(); p.wait()
+            areas = peer.result()
+        assert areas == [region, region], areas
+        print(f'OK: {output} live digest and unchanged reply on one synthetic connection')
+
+
 if __name__ == '__main__':
     check('virtual', (80, 60), 0, (2, 3, 16, 8))
     check('winit', (1920, 1053), 6, (19, 16, 934, 1019))
+    check_live('virtual', (80, 60), 0, (2, 3, 16, 8))

@@ -70,6 +70,7 @@ class PortalTests(unittest.TestCase):
 
     def setUp(self):
         self.methods = []
+        self.signatures = []
         self.devices = 3
         self.granted = 3
         self.deny = None
@@ -116,6 +117,7 @@ class PortalTests(unittest.TestCase):
                        'AvailableCursorModes': 1, 'version': 2}[key])
 
     def method(self, connection, sender, path, name, method, args, invocation):
+        self.signatures.append((method, args.get_type_string()))
         values = args.unpack()
         self.methods.append((name, method, values))
         if name == SESSION and method == 'Close':
@@ -242,6 +244,8 @@ class PortalTests(unittest.TestCase):
             (RD, 'NotifyPointerMotionAbsolute', (self.session, {}, 17, 15.5, 12.0)),
             (RD, 'NotifyPointerButton', (self.session, {}, 273, 1)),
             (RD, 'NotifyPointerButton', (self.session, {}, 273, 0))])
+        self.assertEqual([signature for method, signature in self.signatures if method == 'NotifyPointerButton'],
+                         ['(oa{sv}iu)', '(oa{sv}iu)'])
         self.assertTrue(self.call('pointer', kind='scroll', x=1, y=2, axis='horizontal', amount=-2.5)['ok'])
         self.assertEqual(self.methods[-1], (RD, 'NotifyPointerAxisDiscrete', (self.session, {}, 1, -1)))
         self.assertTrue(self.call('pointer', kind='scroll', x=1, y=2, amount=300)['ok'])
@@ -291,6 +295,8 @@ class PortalTests(unittest.TestCase):
         self.assertEqual(self.call('type', text='A中\n'), dict(ok=True, result=dict(dispatched=True)))
         self.assertEqual(self.methods[5:], [(RD, 'NotifyKeyboardKeysym', (self.session, {}, code, state))
                                             for code in (65, 0x1004e2d, 0xff0d) for state in (1, 0)])
+        self.assertEqual({signature for method, signature in self.signatures if method == 'NotifyKeyboardKeysym'},
+                         {'(oa{sv}iu)'})
         self.assertTrue(self.call('key', key='Return', modifiers=['alt'])['ok'])
         self.assertEqual([args[2:] for _, _, args in self.methods[-4:]],
                          [(0xffe9, 1), (0xff0d, 1), (0xff0d, 0), (0xffe9, 0)])

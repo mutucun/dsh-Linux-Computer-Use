@@ -7,10 +7,10 @@ import type { Commands } from './commands.ts'
 import { DesktopQueue } from './commands.ts'
 import { frameFor, mapPoint, type DesktopState, type Frame } from './state.ts'
 import { allowedWindows, type WindowRequest } from './windows.ts'
-import type { Desktop } from './desktop.ts'
+import type { CaptureHint, Desktop } from './desktop.ts'
 import { targetId } from './windows/generic.ts'
 import { LiveSessionManager } from './live-session.ts'
-import { Input } from './input.ts'
+import { checkInput, Input } from './input.ts'
 export { Input } from './input.ts'
 
 /** Opaque, activation-local observation capability. */
@@ -25,18 +25,20 @@ type SemanticTarget = { id: number; pid: number; title: string; fingerprint?: st
 export interface LiveCapture {
   grantId?: string
   transport?: { capture: string; inventory: string }
+  hint?: CaptureHint
   attachmentSaves: number
   fresh(): boolean
   last?: {
     fingerprint: string
     digest: string
+    rawDigest?: string
     image: ImageAttachmentRef
     valid(): boolean
     release(): void
   }
 }
 type Snapshot = { owner: object | undefined; expires: number } & (
-  | { kind: 'image'; image: Pick<ImageAttachmentRef, 'width' | 'height'>; frame: Frame; live?: LiveCapture }
+  | { kind: 'image'; image: Pick<ImageAttachmentRef, 'width' | 'height'>; frame: Frame; fresh?: () => boolean }
   | { kind: 'tree'; nodes: z.infer<typeof AccessibleNode>[]; target: SemanticTarget }
 )
 
@@ -53,6 +55,10 @@ export class DesktopBackend {
     this.live = new LiveSessionManager(this)
   }
   get configForLive() { return this.config }
+
+  watchChanges(notify: () => void): () => void {
+    return this.desktop.watchChanges?.(notify) ?? (() => {})
+  }
 
   /** Verify the selected compositor and required protocols without moving input.
    * @param signal - startup cancellation.
@@ -97,7 +103,9 @@ export class DesktopBackend {
    */
   async capture(windowId: number, owner: object | undefined, signal: AbortSignal, area: 'window' | 'output' = 'window', live?: LiveCapture) {
     await this.desktop.prepareCapture?.(windowId, area, owner, signal, live?.grantId)
-    const { frame, data } = await this.nativeCapture(windowId, signal, area)
+    const hint = live?.hint
+    const { frame, data } = await this.nativeCapture(windowId, signal, area, undefined, hint)
+    const meta = this.desktop.captureMeta?.()
     signal.throwIfAborted()
     // Compare source bytes before paying for normalization and durable storage.
     // Only the immutable image reference is reused, never an input capability.
@@ -108,12 +116,12 @@ export class DesktopBackend {
     signal.throwIfAborted()
     cached?.release()
     const expires = Date.now() + this.config.snapshotTtlMs
-    const snapshotId = this.remember({ kind: 'image', owner, frame, image, expires, ...(live ? { live } : {}) })
+    const snapshotId = this.remember({ kind: 'image', owner, frame, image, expires, ...(live ? { fresh: live.fresh } : {}) })
     if (live && digest !== undefined) {
       live.transport = this.desktop.transport?.() ?? { capture: this.desktop.name, inventory: this.desktop.name }
       if (!reuse) live.attachmentSaves++
       if (frame.window.sessionId) live.grantId = frame.window.sessionId
-      live.last = { fingerprint: frame.fingerprint, digest, image,
+      live.last = { fingerprint: frame.fingerprint, digest, ...(meta?.rawDigest ? { rawDigest: meta.rawDigest } : {}), image,
         valid: () => this.snapshots.has(snapshotId) && expires > Date.now(),
         release: () => { this.snapshots.delete(snapshotId) } }
     }
@@ -121,10 +129,11 @@ export class DesktopBackend {
   }
 
   /** Capture raw PNG bytes for the official CUA native protocol. */
-  async nativeCapture(windowId: number, signal: AbortSignal, area: 'window' | 'output' = 'window', observed?: DesktopState) {
+  async nativeCapture(windowId: number, signal: AbortSignal, area: 'window' | 'output' = 'window', observed?: DesktopState,
+    hint?: CaptureHint) {
     signal.throwIfAborted()
     const frame = frameFor(observed ?? await this.state(signal), windowId, area)
-    const data = await this.desktop.capture(frame, signal)
+    const data = await this.desktop.capture(frame, signal, hint)
     if (frameFor(await this.state(signal), windowId, area).fingerprint !== frame.fingerprint) {
       throw new Error('Window changed during capture; capture again')
     }
@@ -142,6 +151,23 @@ export class DesktopBackend {
     const { width, height } = frame
     const snapshotId = this.remember({ kind: 'image', owner, frame, image: { width, height }, expires: Date.now() + this.config.snapshotTtlMs })
     return { snapshotId, width, height }
+  }
+
+  /** Internal, single-use batch guard. Keep the dimensions the caller actually saw.
+   * A new window layout requires observation before interpreting further coordinates. */
+  async captureStep(windowId: number, owner: object | undefined, signal: AbortSignal, area: Frame['area'],
+    live: LiveCapture, fresh: () => boolean) {
+    const last = live.last
+    if (!last) throw new Error('Missing batch reference frame')
+    await this.desktop.prepareCapture?.(windowId, area, owner, signal, live.grantId)
+    const observed = await this.state(signal)
+    if (frameFor(observed, windowId, area).fingerprint !== last.fingerprint) throw new Error('Window changed during batch')
+    const { frame } = await this.nativeCapture(windowId, signal, area, observed)
+    signal.throwIfAborted()
+    const { width, height } = last.image
+    const snapshotId = this.remember({ kind: 'image', owner, frame, image: { width, height }, fresh,
+      expires: Date.now() + this.config.snapshotTtlMs })
+    return { snapshotId, release: () => this.snapshots.delete(snapshotId) }
   }
 
   /** Use niri's semantic API instead of simulated desktop shortcuts.
@@ -173,22 +199,18 @@ export class DesktopBackend {
     this.writable()
     const snapshot = await this.current(id, owner, signal)
     if (snapshot.kind !== 'image') throw new Error('Input requires a screenshot snapshotId')
-    if (snapshot.live && !snapshot.live.fresh()) throw new Error('Live frame expired during validation; request a fresh frame')
+    if (snapshot.fresh && !snapshot.fresh()) throw new Error('Live frame expired during validation; request a fresh frame')
     const { targetKind, is_focused } = snapshot.frame.window
     const sharedOutput = this.config.allowedAppIds.length === 0 && snapshot.frame.area === 'output' && (
       (targetKind === 'portal' && this.desktop.name === 'portal') ||
       (targetKind === 'output' && this.desktop.name === 'generic' && this.config.allowOutputInput))
     if (!is_focused && !sharedOutput) throw new Error('Focus the target window and capture again before input')
-    if (action.kind === 'text' && (action.text.length > this.config.maxTextLength || action.text.includes('\0'))) throw new Error('Text is too long or contains NUL')
+    checkInput(action, snapshot.image, this.config.maxTextLength)
     let point: { x: number; y: number } | undefined
     let target: { x: number; y: number } | undefined
     if ('x' in action) {
       point = mapPoint(snapshot.frame, snapshot.image, action.x, action.y)
-      if (action.kind === 'drag') {
-        if (action.toX === undefined || action.toY === undefined) throw new Error('Drag requires toX and toY')
-        target = mapPoint(snapshot.frame, snapshot.image, action.toX, action.toY)
-      }
-      if (action.kind === 'scroll' && action.amount === undefined) throw new Error('Scroll requires amount')
+      if (action.kind === 'drag') target = mapPoint(snapshot.frame, snapshot.image, action.toX!, action.toY!)
     }
     this.writable()
     this.snapshots.clear() // Failed or partial input also invalidates earlier capabilities.

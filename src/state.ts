@@ -68,6 +68,10 @@ export function frameFor(state: DesktopState, windowId: number, area: 'window' |
     transform: output.transform, scale: output.scale, x, y, width, height, fingerprint: createHash('sha256').update(JSON.stringify({ window, output, name })).digest('hex') }
 }
 
+export function checkPoint(image: { width: number; height: number }, x: number, y: number) {
+  if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= image.width || y >= image.height) throw new Error('Coordinates are outside the captured image')
+}
+
 /** Convert pixels in the stored (possibly normalized) image, not physical monitor pixels.
  * @param frame - output-local captured rectangle.
  * @param image - dimensions returned by the attachment store.
@@ -76,6 +80,6 @@ export function frameFor(state: DesktopState, windowId: number, area: 'window' |
  * @returns output-local logical coordinates.
  */
 export function mapPoint(frame: Frame, image: { width: number; height: number }, x: number, y: number): { x: number; y: number } {
-  if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= image.width || y >= image.height) throw new Error('Coordinates are outside the captured image')
+  checkPoint(image, x, y)
   return { x: frame.x + x * frame.width / image.width, y: frame.y + y * frame.height / image.height }
 }

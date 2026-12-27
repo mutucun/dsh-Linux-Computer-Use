@@ -27,6 +27,10 @@ computer_session_stop(sessionId)
 - 会话空闲 30 秒后自动停止采集、释放名额并撤销当前快照。读取帧和执行动作会续期，后台刷新不会续期。主动停止和卸载也会取消正在进行的采集。
 - `computer_session_action` 与旧 `niri_input` 一样受 `readOnly` 和 snapshot 校验保护。
 
+## 批量输入（v0.13.0）
+
+`computer_session_action` 在派发前检查整批参数（包括拖拽终点、滚动量和文本限制）。执行中失败时错误带 `progress`：`failedStep`、`total`、`dispatched` 和 `phase`（`preflight`、`dispatch`、`refresh`）。失败后旧帧不可重放；用 `computer_session_frame` 的 `refresh: true` 取得新帧后再决定下一步。`includeStats` 返回 `intermediateFrames` 和最后一次 `lastBatchFailure`。批量动作的中间帧只做一次性校验，不保存为附件。
+
 ## 后台刷新与帧有效性（v0.12.0）
 
 `FrameStream` 初始刷新间隔为 500 毫秒。默认配置下连续 3 次、6 次刷新画面不变，间隔分别延长至 1 秒、2 秒。画面变动或操作完成后，下一次间隔缩短到 250 毫秒。`liveAdaptiveRefresh: false` 固定使用初始间隔。实际帧率还取决于采集和排队耗时。
@@ -51,11 +55,12 @@ computer_session_stop(sessionId)
 
 | 字段 | 含义 |
 | --- | --- |
-| `frames`、`droppedFrames`、`actions` | 成功采集数、繁忙跳过的定时刷新数和已派发的动作数 |
+| `frames`、`intermediateFrames`、`droppedFrames`、`actions` | 成功采集数（含批量中间帧）、其中不保存为附件的中间帧数、繁忙跳过的定时刷新数和已派发的动作数 |
 | `frameAgeMs`、`lastCaptureMs` | 最新帧从采集开始到读帧的时间、最近一次成功采集的耗时，单位为毫秒 |
 | `queueWaitMs`、`intervalMs` | 本次读帧等候队列的时间和当前刷新间隔，单位为毫秒 |
 | `attachmentSaves` | 本会话向附件库提交图像的次数，复用旧附件时不计入 |
 | `transport.capture`、`transport.inventory` | 最近一次成功采集的图像路径和状态查询路径，例如 `screencopy` 和 `ipc` |
+| `lastBatchFailure` | 最近一次失败批次的可恢复进度（`failedStep`、`total`、`dispatched`、`phase`） |
 
 ## 当前范围
 
