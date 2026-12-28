@@ -29,7 +29,7 @@
 - **一个插件，六种桌面路径。** `compositor: auto` 依次识别 niri、Sway、Hyprland、GNOME/KDE 门户，最后尝试通用 Wayland。
 - **官方 DSH CUA provider。** `cua.listApps()`、`getApp()`、`getWindows()`、`getScreenshot()`、无障碍树和结构化输入，共用 DSH 的授权与 Agent 生命周期。
 - **默认安全。** 未显式开启前保持只读；输入要求当前前台窗口的新截图；每个 `snapshotId` 只能使用一次。
-- **测试覆盖。** 常规检查包含 135 个 TypeScript 测试、52 个 Python 测试，另有 niri、Sway、通用 Wayland、Hyprland、X11 隔离验收脚本。
+- **测试覆盖。** 常规检查包含 147 个 TypeScript 测试、52 个 Python 测试，另有 niri、Sway、通用 Wayland、Hyprland、X11 隔离验收脚本。
 - **MIT 开源，保留上游署名。** niri 基础实现来自 [stevessr/dsh-niri](https://github.com/stevessr/dsh-niri/tree/2fa34ea7b97059b10c115b4a69194d5c53b9d2f2)，沿用其 MIT 许可。
 
 ## 安装
@@ -42,7 +42,9 @@
 sudo pacman -S --needed niri grim wtype python-gobject at-spi2-core
 ```
 
-v0.13.0 默认复用 niri 只读 IPC 和事件通知。助手解释器能导入 `cairo` 时，`waylandCapture: auto` 会尝试用常驻助手按需采集、编码前判重并复用共享内存缓冲区，通过管道传回 PNG。请保留 `grim` 以便回退。设 `niriIpc: false` 和 `waylandCapture: grim` 可恢复命令行路径，详见[配置说明](docs/configuration.md)。
+从 v0.13.1 起，安装包内的 Wayland 输入助手可在同一进程中连续处理指针请求和显示连接身份检查，空闲 30 秒后退出。键盘输入仍使用 `wtype`。
+
+niri 默认复用只读 IPC 和事件通知。助手解释器能导入 `cairo` 时，`waylandCapture: auto` 会尝试用常驻助手按需采集、编码前判重并复用共享内存缓冲区，通过管道传回 PNG。请保留 `grim` 以便回退。设 `niriIpc: false` 和 `waylandCapture: grim` 可恢复命令行路径，详见[配置说明](docs/configuration.md)。
 
 X11 需要 `xdotool`、ImageMagick 的 `import` 和 `xrandr`。GNOME、KDE 及没有 wlroots 专用输入协议的 Wayland 桌面使用 `xdg-desktop-portal`、PipeWire、GStreamer 和 `python-gobject`，首次选择屏幕或输入设备时会显示系统授权对话框。
 
@@ -59,8 +61,8 @@ dsh plugin --profile web add dsh-linux-computer-use
 或下载 Release 附件后，在安装包所在目录执行：
 
 ```sh
-curl -fLO https://github.com/mutucun/dsh-Linux-Computer-Use/releases/download/v0.13.0/dsh-linux-computer-use-0.13.0.tgz
-dsh plugin --profile web add "$PWD/dsh-linux-computer-use-0.13.0.tgz"
+curl -fLO https://github.com/mutucun/dsh-Linux-Computer-Use/releases/download/v0.13.1/dsh-linux-computer-use-0.13.1.tgz
+dsh plugin --profile web add "$PWD/dsh-linux-computer-use-0.13.1.tgz"
 ```
 
 也可以在 [dsh-market](https://github.com/dsh-market/dsh-market) 中打开 **Plugins → Discover**，搜索 `dsh-Linux-Computer-Use` 安装。从源码构建可执行 `pnpm install --frozen-lockfile` 和 `pnpm pack --pack-destination .`。

@@ -3,6 +3,7 @@ import json
 import os
 import signal
 import subprocess
+import tarfile
 import tempfile
 import time
 from contextlib import contextmanager
@@ -51,6 +52,7 @@ class Session:
             if self.package.suffix != '.tgz' or not self.package.is_file():
                 raise SystemExit(f'Expected a local .tgz package: {self.package}')
         self.python = helper_python()
+        self.installed_profile = None
         self.launching = False
         self.pending_signal = None
 
@@ -159,7 +161,51 @@ class Session:
                                              '--method', 'org.freedesktop.DBus.Peer.Ping'], env=env,
                                             capture_output=True, timeout=5).returncode == 0, 15, 'accessibility registry')
 
+    def install_profile(self, provider):
+        """Run the real DSH installer once per fresh session, independently of the display."""
+        profile = provider + '-check'
+        if self.installed_profile == profile:
+            return profile
+        home = self.runtime / 'installer'
+        home.mkdir(mode=0o700)
+        env = dict(PATH=os.environ['PATH'], HOME=str(home), DSH_HOME=str(self.root / 'dsh'), CI='true')
+        args = ['dsh', 'plugin', '--profile', profile, 'add', '--ignore-scripts']
+        cache = os.environ.get('DSH_ACCEPTANCE_PNPM_CACHE')
+        if cache:
+            cache = Path(cache).resolve()
+            store = cache / 'data/pnpm/store'
+            if not store.is_dir() or not (cache / 'cache/pnpm').is_dir():
+                raise SystemExit(f'Missing offline pnpm cache at {cache}')
+            env['XDG_CACHE_HOME'] = str(cache / 'cache')
+            args.extend(['--config.offline=true', '--config.update-notifier=false', '--config.fetch-retries=0',
+                         f'--store-dir={store}', '--config.package-import-method=copy'])
+        print('acceptance package:', self.package, flush=True)
+        log = self.root / 'plugin.log'
+        started = time.monotonic()
+        plugin = self.start([*args, str(self.package)], env, log.name, stdin=subprocess.DEVNULL)
+        try:
+            status = plugin.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            raise SystemExit(f'DSH profile setup timed out after 60 s, see {log}') from None
+        if status != 0:
+            raise SystemExit(f'DSH profile setup exited with {status}, see {log}')
+        self.procs.remove((plugin, log.name))
+        if self.package.is_file():
+            installed = self.root / 'dsh/profiles' / profile / 'node_modules/dsh-linux-computer-use'
+            with tarfile.open(self.package, 'r:gz') as archive:
+                files = [item for item in archive if item.isfile()]
+                for item in files:
+                    path = (installed / item.name.removeprefix('package/')).resolve()
+                    if (not item.name.startswith('package/') or not path.is_relative_to(installed) or
+                            not path.is_file() or path.read_bytes() != archive.extractfile(item).read()):
+                        raise SystemExit(f'Installed plugin differs from package at {item.name}, see {log}')
+                print(f'Verified {len(files)} installed package files', flush=True)
+        self.installed_profile = profile
+        print(f'DSH profile ready in {time.monotonic() - started:.2f} s', flush=True)
+        return profile
+
     def run(self, env, provider, config):
+        profile = self.install_profile(provider)
         self.accessibility(env)
         app = self.root / 'app'
         app.mkdir()
@@ -176,15 +222,8 @@ class Session:
                                                            readOnly=False, autoProvision=False)},
             {'insert': [{'id': 'sway-acceptance', 'name': str(FIXTURES / 'sway-acceptance.mjs')}]},
         ]))
-        profile = provider + '-check'
         dsh_env = dict(env, DSH_HOME=str(self.root / 'dsh'), SWAY_ACCEPTANCE_ROOT=str(self.root),
                        SWAY_ACCEPTANCE_PROVIDER=provider)
-        print('acceptance package:', self.package, flush=True)
-        plugin = self.start(['dsh', 'plugin', '--profile', profile, 'add', '--ignore-scripts', str(self.package)],
-                            dsh_env, 'plugin.log')
-        if plugin.wait(timeout=60) != 0:
-            raise SystemExit(f'profile setup failed, see {self.root / "plugin.log"}')
-        self.procs.remove((plugin, 'plugin.log'))
         self.start(['dsh', '--profile', profile, '--patch', str(patch), '--no-open',
                     '--host', '127.0.0.1', '--port', '0'], dsh_env, 'dsh.log')
         outcome = self.wait_for(lambda: read_json(self.root / 'acceptance.json'), 120, 'acceptance result')

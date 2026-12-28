@@ -10,6 +10,16 @@ TypeScript 测试使用 DSH `0.2.2-rc.5` 的真实 Cordis 组合、原生工具�
 
 v0.11.2 用模拟时钟检验空闲释放、静止画面续期、跨工具快照失效、采集失败恢复与繁忙跳帧。模拟 Portal 进程记录授权请求，撤销共享后应只有最初的一次 `open`。Python 的 `acceptance_test.py` 单独检查验收判定和嵌套 niri 环境的套接字选择，实际桌面流程需要另行运行。
 
+### 0.13.1 安装包回归
+
+从项目根目录运行以下命令。测试从本地包提取运行入口，使用两个私有套接字，只检查连接身份。20 次请求应由一个 Python 进程处理，回退 0 次，两个套接字各接受 20 次核对。它不连接用户桌面。
+
+```sh
+node tests/fixtures/input-package.mjs release/dsh-linux-computer-use-0.13.1.tgz
+```
+
+图形复测时在下方双路径验收命令中将 `DSH_ACCEPTANCE_PACKAGE` 指向本次候选包。确认输入、激活和实时点击均成功，最终计数为 3。
+
 ### 0.13.0 无界面复查
 
 `pnpm test` 包含新增的批量输入预检、失败进度、刷新定时、常驻输入助手、niri 事件和 live 摘要/缓冲复用用例；`pnpm test:helper` 包含 portal 参数签名、输入助手及 screencopy 回归。当前为 135 个 TypeScript 测试和 52 个 Python 测试。`tests/fixtures/screencopy-wire.py` 继续用私有合成套接字验证 Python 绑定，不连接桌面。真实桌面性能仍须按隔离验收另行测量。
