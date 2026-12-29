@@ -5,12 +5,33 @@ import { isAbsolute } from 'node:path'
 import { parseNiriMessage } from './niri-ipc.ts'
 
 const INITIAL_SNAPSHOT_EVENTS = new Set(['WorkspacesChanged', 'WindowsChanged', 'OverviewOpenedOrClosed', 'ConfigLoaded'])
-const IGNORED_EVENTS = new Set(['ConfigLoaded', 'KeyboardLayoutsChanged', 'KeyboardLayoutSwitched'])
+const IGNORED_EVENTS = new Set(['ConfigLoaded', 'KeyboardLayoutsChanged', 'KeyboardLayoutSwitched',
+  'WindowFocusTimestampChanged', 'CastsChanged', 'CastStartedOrChanged', 'CastStopped', 'ScreenshotCaptured'])
+
+// Missing or unfamiliar payloads, focus changes and workspace switches affect all listeners.
+function targets(kind: string, payload: unknown): Set<number> | undefined {
+  if (!payload || typeof payload !== 'object') return
+  const value = payload as { id?: unknown; window?: { id?: unknown }; changes?: unknown }
+  if (kind === 'WindowLayoutsChanged' && Array.isArray(value.changes)) {
+    const ids = new Set<number>()
+    for (const pair of value.changes) {
+      if (!Array.isArray(pair) || !Number.isSafeInteger(pair[0])) return
+      ids.add(pair[0])
+    }
+    return ids
+  }
+  const id = kind === 'WindowOpenedOrChanged' ? value.window?.id : kind === 'WindowClosed' ? value.id : undefined
+  return typeof id === 'number' && Number.isSafeInteger(id) ? new Set([id]) : undefined
+}
+
+type Subscription = { listener: () => void; windowId: number | undefined }
 
 /** One read-only event connection, opened only while a live session is listening. */
 export class NiriEvents {
   private socket?: Socket
-  private listeners = new Set<() => void>()
+  private listeners = new Set<Subscription>()
+  private pending = new Set<Subscription>()
+  private handshake?: NodeJS.Timeout
   private buffer = Buffer.alloc(0)
   private ready = false
   private connecting = false
@@ -20,16 +41,18 @@ export class NiriEvents {
   private retryDelay = 0
   private initialSeen = new Set<string>()
 
-  constructor(private readonly path: string, private readonly limit: number) {}
+  constructor(private readonly path: string, private readonly limit: number, private readonly timeoutMs = 1_500) {}
 
-  subscribe(listener: () => void): () => void {
-    this.listeners.add(listener)
+  subscribe(listener: () => void, windowId?: number): () => void {
+    const subscription = { listener, windowId }
+    this.listeners.add(subscription)
     if (this.listeners.size === 1) void this.open()
     let active = true
     return () => {
       if (!active) return
       active = false
-      this.listeners.delete(listener)
+      this.listeners.delete(subscription)
+      this.pending.delete(subscription)
       if (!this.listeners.size) this.close()
     }
   }
@@ -56,6 +79,8 @@ export class NiriEvents {
       const disconnected = () => {
         if (this.socket === socket) this.fail()
       }
+      this.handshake = setTimeout(disconnected, Math.min(1_500, this.timeoutMs))
+      this.handshake.unref()
       socket.on('error', disconnected).on('end', disconnected).on('close', disconnected)
       socket.on('connect', () => {
         if (this.socket === socket && !this.stopped) socket.write(JSON.stringify('EventStream') + '\n')
@@ -93,6 +118,7 @@ export class NiriEvents {
     const [kind] = keys
     if (!this.ready) {
       if (kind !== 'Ok' || message.Ok !== 'Handled') { this.fail(new Error('niri EventStream was not accepted')); return false }
+      clearTimeout(this.handshake)
       this.ready = true
       this.retryDelay = 0
       return true
@@ -105,29 +131,28 @@ export class NiriEvents {
       this.initialSeen.add(kind!)
       return true
     }
-    this.notify()
+    this.notify(targets(kind!, message[kind!]))
     return true
   }
 
-  private notify(): void {
-    if (this.notifyTimer) return
+  private notify(ids?: Set<number>): void {
+    for (const sub of this.listeners) {
+      if (sub.windowId === undefined || !ids || ids.has(sub.windowId)) this.pending.add(sub)
+    }
+    if (!this.pending.size || this.notifyTimer) return
     this.notifyTimer = setTimeout(() => {
       delete this.notifyTimer
       if (this.stopped) return
-      for (const listener of this.listeners) {
+      for (const { listener } of this.pending) {
         try { listener() } catch (error) { this.fail(error) }
       }
+      this.pending.clear()
     }, 20)
     this.notifyTimer.unref()
   }
 
   private fail(error?: unknown): void {
-    const socket = this.socket
-    delete this.socket
-    if (socket) socket.destroy()
-    this.ready = false
-    this.buffer = Buffer.alloc(0)
-    if (this.notifyTimer) { clearTimeout(this.notifyTimer); delete this.notifyTimer }
+    this.close()
     if (this.stopped || !this.listeners.size) return
     const delay = Math.min(30_000, this.retryDelay * 2 || 250)
     this.retryDelay = delay
@@ -142,6 +167,8 @@ export class NiriEvents {
   }
 
   private close(): void {
+    clearTimeout(this.handshake)
+    this.pending.clear()
     if (this.retryTimer) { clearTimeout(this.retryTimer); delete this.retryTimer }
     if (this.notifyTimer) { clearTimeout(this.notifyTimer); delete this.notifyTimer }
     const socket = this.socket

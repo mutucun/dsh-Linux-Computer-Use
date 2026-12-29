@@ -9,7 +9,7 @@ import type { NativeChannel, NativeClientConfig } from '@deepseek-ai/dsh-cua/nat
 import type { DesktopBackend } from './backend.ts'
 import type { Config } from './config.ts'
 import { SCROLL_UNITS_PER_LINE } from './input.ts'
-import { pngDimensions } from './png.ts'
+import { windowVisibility, type DesktopState } from './state.ts'
 
 type LinuxCuaOptions = { backend: DesktopBackend; config: Config }
 type Request = { id: string; method: string; params: Record<string, any> }
@@ -72,16 +72,29 @@ function capabilities(config: Config) {
   }
 }
 
-function bounds(state: any, window: any) {
-  const output = state.outputs[window.output ?? state.workspaces.find((w: any) => w.id === window.workspace_id)?.output ?? '']?.logical
-  const position = window.layout.tile_pos_in_workspace_view
+function bounds(state: DesktopState, window: DesktopState['windows'][number]) {
+  const { output } = windowVisibility(state, window)
   if (output && (window.targetKind === 'portal' || window.targetKind === 'output')) {
     return { x: output.x, y: output.y, width: output.width, height: output.height }
   }
+  const position = window.layout.tile_pos_in_workspace_view
   if (!output || !position) return { x: 0, y: 0, width: window.layout.window_size[0], height: window.layout.window_size[1] }
   const [dx, dy] = window.layout.window_offset_in_tile
   return { x: output.x + Math.ceil(position[0] + dx), y: output.y + Math.ceil(position[1] + dy),
     width: Math.floor(window.layout.window_size[0]), height: Math.floor(window.layout.window_size[1]) }
+}
+
+// PR #5: the host compares these dimensions with the original PNG before scaling.
+// Decoding and cropping stay in the existing capture pipeline.
+const pngHeader = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex')
+function screenshotSize(data: Buffer, frame: { width: number; height: number; window: { targetKind?: string | undefined } }) {
+  if (data.length >= 24 && data.subarray(0, 16).equals(pngHeader)) {
+    const pixelWidth = data.readUInt32BE(16), pixelHeight = data.readUInt32BE(20)
+    if (!pixelWidth || !pixelHeight) throw new Error('Empty PNG image')
+    return { pixelWidth, pixelHeight }
+  }
+  if (frame.window.targetKind) throw new Error('Missing PNG dimensions')
+  return { pixelWidth: frame.width, pixelHeight: frame.height }
 }
 
 function apps(state: any) {
@@ -107,10 +120,29 @@ function snapshotNode(snapshots: Map<string, Snapshot>, p: Record<string, any>):
 async function operation(request: Request, options: LinuxCuaOptions, owner: object, snapshots: Map<string, Snapshot>, signal: AbortSignal): Promise<JsonValue> {
   const { backend } = options
   if (request.method === 'getCapabilities') return capabilities(options.config) as any
-  const state = await backend.state(signal)
+  const state = await backend.state(signal, owner)
   signal.throwIfAborted()
   const p = request.params
-  const appWindows = (handle: string) => state.windows.filter((w: any) => (w.app_id ?? (w.pid === null ? 'unknown' : `pid:${w.pid}`)) === appIdOf(handle))
+  const appWindows = (handle: string) => state.windows.filter(w => (w.app_id ?? (w.pid === null ? 'unknown' : `pid:${w.pid}`)) === appIdOf(handle))
+  const describeWindows = () => appWindows(p.appHandle).map(w => {
+    const { isOnScreen, onCurrentSpace } = windowVisibility(state, w)
+    return { windowId: windowId(w.id), appName: w.app_id ?? 'Linux application', title: w.title ?? '',
+      bounds: bounds(state, w), isOnScreen, onCurrentSpace }
+  })
+  const chooseWindow = () => {
+    const windows = appWindows(p.appHandle)
+    if (p.windowId !== undefined) {
+      const target = windows.find(w => windowId(w.id) === p.windowId)
+      if (!target) throw new Error('Window not found')
+      return target
+    }
+    const visible = windows.filter(w => windowVisibility(state, w).isOnScreen)
+    const focused = visible.filter(w => w.is_focused)
+    if (focused.length === 1) return focused[0]!
+    if (visible.length === 1) return visible[0]!
+    if (!windows.length) throw new Error('Window not found')
+    throw new Error('No unambiguous visible window. Specify windowId or focus the target first.')
+  }
   if (request.method === 'listApps') return apps(state) as any
   if (request.method === 'findApps') return (apps(state) as any[])
     .filter(app => p.query == null || app.name.toLowerCase().includes(String(p.query).toLowerCase()) || app.identity.toLowerCase().includes(String(p.query).toLowerCase()))
@@ -121,27 +153,29 @@ async function operation(request: Request, options: LinuxCuaOptions, owner: obje
     return { appHandle: selected.id, name: selected.name, bundleId: selected.bundleId, running: true,
       authorization: { id: createHash('sha256').update(selected.identity).digest('hex'), name: selected.name } } as any
   }
-  if (request.method === 'listWindows') return appWindows(p.appHandle).map((w: any) => ({ windowId: windowId(w.id), appName: w.app_id ?? 'Linux application', title: w.title ?? '', bounds: bounds(state, w), isOnScreen: w.visible !== false, onCurrentSpace: w.visible !== false })) as any
+  if (request.method === 'listWindows') return describeWindows() as any
   if (request.method === 'activate' || request.method === 'show') {
-    const windows = appWindows(p.appHandle); const target = p.windowId ? windows.find((w: any) => windowId(w.id) === p.windowId) : windows[0]
-    if (!target) throw new Error('Window not found')
-    await backend.windowAction({ windowId: target.id, expectedAppId: target.app_id, action: 'focus' }, signal)
+    const target = chooseWindow()
+    await backend.windowAction({ windowId: target.id, expectedAppId: target.app_id, action: 'focus' }, signal, owner)
     return { dispatched: true, windowId: windowId(target.id), foregroundChanged: null } as any
   }
   if (request.method === 'screenshot') {
     const id = numericWindow(p.windowId)
     const target = appWindows(p.appHandle).find(w => w.id === id)
     if (!target) throw new Error('Window not found')
-    const area = target.targetKind === 'portal' || target.targetKind === 'output' ? 'output' : 'window'
-    const raw = await backend.nativeCapture(id, signal, area, state)
-    const pixels = pngDimensions(raw.data)
-    return { mimeType: 'image/png', data: raw.data.toString('base64'), pixelWidth: pixels.width, pixelHeight: pixels.height,
-      windowId: p.windowId, bounds: bounds(state, raw.frame.window), coordinateSpace: 'window-pixels' } as any
+    const output = target.targetKind === 'portal' || target.targetKind === 'output'
+    const { data, frame } = await backend.nativeCapture(id, signal, output ? 'output' : 'window', state, owner)
+    const box = output ? { x: frame.outputX, y: frame.outputY, width: frame.width, height: frame.height } : bounds(state, frame.window)
+    return { mimeType: 'image/png', data: data.toString('base64'), ...screenshotSize(data, frame),
+      windowId: p.windowId, bounds: box, coordinateSpace: 'window-pixels' } as any
   }
   if (request.method === 'getState') {
-    const windowList = appWindows(p.appHandle).map((w: any) => ({ windowId: windowId(w.id), appName: w.app_id ?? 'Linux application', title: w.title ?? '', bounds: bounds(state, w), isOnScreen: w.visible !== false, onCurrentSpace: w.visible !== false }))
-    if (!p.windowId) return { appHandle: p.appHandle, windowId: null, snapshotId: `linux-snapshot:${randomUUID()}`, tree: windowList.map(w => `${w.windowId} ${w.title}`).join('\n'), windows: windowList, truncated: false } as any
-    const id = numericWindow(p.windowId); const tree = await backend.tree(id, owner, signal) as any
+    if (p.windowId === undefined) {
+      const windows = describeWindows()
+      return { appHandle: p.appHandle, windowId: null, snapshotId: `linux-snapshot:${randomUUID()}`,
+        tree: windows.map(w => `${w.windowId} ${w.title}`).join('\n'), windows, truncated: false } as any
+    }
+    const tree = await backend.tree(chooseWindow().id, owner, signal) as any
     const nodes = (tree.nodes ?? []) as TreeNode[]
     const snapshotId = `linux-snapshot:${randomUUID()}`
     const byElement = new Map<string, number>()
@@ -192,8 +226,7 @@ async function operation(request: Request, options: LinuxCuaOptions, owner: obje
     return { dispatched: true } as any
   }
   if (request.method === 'typeText' || request.method === 'paste' || request.method === 'pressKey') {
-    const windows = appWindows(p.appHandle); const target = p.windowId ? windows.find((w: any) => windowId(w.id) === p.windowId) : windows[0]
-    if (!target) throw new Error('Window not found')
+    const target = chooseWindow()
     const cap = await backend.captureForInput(target.id, owner, signal, state)
     await backend.input(cap.snapshotId, request.method === 'pressKey'
       ? { kind: 'key', key: p.key, modifiers: modifiers(p.modifiers) }
@@ -221,14 +254,14 @@ export function createLinuxCuaChannel(options: LinuxCuaOptions): NativeChannel {
   const input = new PassThrough(); const output = new PassThrough(); const owner = {}
   const snapshots = new Map<string, Snapshot>()
   const pending = new Map<string, AbortController>()
-  let resolveClosed!: () => void
+  let resolveClosed!: (cleanup: Promise<void> | undefined) => void
   const done = new Promise<void>(resolve => { resolveClosed = resolve })
   let buffer = ''; let closed = false
   function finish() {
-    if (!closed || pending.size) return
+    if (!closed || pending.size || output.writableEnded) return
     snapshots.clear()
     output.end()
-    resolveClosed()
+    resolveClosed(options.backend.releaseOwner?.(owner))
   }
   function close() {
     if (closed) return
@@ -249,7 +282,8 @@ export function createLinuxCuaChannel(options: LinuxCuaOptions): NativeChannel {
       pending.set(id, controller)
       try {
         const result = await options.backend.queue.run(controller.signal,
-          signal => operation(request, options, owner, snapshots, signal))
+          signal => operation(request, options, owner, snapshots, signal),
+          request.method === 'screenshot' ? options.backend.captureTimeoutMs : undefined)
         if (!closed) output.write(JSON.stringify({ id, result }) + '\n')
       } finally {
         pending.delete(id)

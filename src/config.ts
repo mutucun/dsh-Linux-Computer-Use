@@ -15,6 +15,7 @@ export interface Config {
   compositor: 'auto' | 'niri' | 'sway' | 'hyprland' | 'generic' | 'portal'
   portalTimeoutMs: number
   portalIdleMs: number
+  kdeWindows: boolean
   allowOutputInput: boolean
   niriCommand: string
   niriIpc: boolean
@@ -23,6 +24,7 @@ export interface Config {
   hyprctlCommand: string
   grimCommand: string
   waylandCapture: 'auto' | 'grim' | 'screencopy'
+  waylandKeyboard: 'wtype' | 'persistent'
   wtypeCommand: string
   pythonCommand: string
   autoProvision: boolean
@@ -41,10 +43,9 @@ export interface Config {
   maxImageBytes: number
   maxSnapshots: number
   snapshotTtlMs: number
-  liveSessionIdleMs: number
-  kdeWindows: boolean
   liveMaxFrameAgeMs: number
   liveAdaptiveRefresh: boolean
+  sessionWaitTool: boolean
   maxPendingCalls: number
   maxTreeNodes: number
   maxTreeDepth: number
@@ -67,6 +68,7 @@ export const Config: any = s.object({ // eslint-disable-line @typescript-eslint/
   importCommand: command('import'),
   compositor: s.union(['auto', 'niri', 'sway', 'hyprland', 'generic', 'portal'] as const).default('auto'),
   portalTimeoutMs: duration(90_000), portalIdleMs: duration(120_000),
+  kdeWindows: s.boolean().default(false),
   allowOutputInput: s.boolean().default(false),
   niriCommand: command('niri'),
   niriIpc: s.boolean().default(true),
@@ -75,6 +77,7 @@ export const Config: any = s.object({ // eslint-disable-line @typescript-eslint/
   hyprctlCommand: command('hyprctl'),
   grimCommand: command('grim'),
   waylandCapture: s.union(['auto', 'grim', 'screencopy'] as const).default('auto'),
+  waylandKeyboard: s.union(['wtype', 'persistent'] as const).default('wtype'),
   wtypeCommand: command('wtype'),
   pythonCommand: command('auto'),
   autoProvision: s.boolean().default(true),
@@ -87,11 +90,10 @@ export const Config: any = s.object({ // eslint-disable-line @typescript-eslint/
   maxOutputBytes: s.number().step(1).min(1024).max(Number.MAX_SAFE_INTEGER).default(1_048_576),
   maxImageBytes: s.number().step(1).min(1024).max(Number.MAX_SAFE_INTEGER).default(16_777_216),
   maxSnapshots: s.number().step(1).min(1).max(256).default(16),
-  snapshotTtlMs: duration(300_000),
-  liveSessionIdleMs: duration(180_000),
-  kdeWindows: s.boolean().default(true),
+  snapshotTtlMs: duration(30_000),
   liveMaxFrameAgeMs: s.number().step(1).min(50).max(30_000).default(1_500),
   liveAdaptiveRefresh: s.boolean().default(true),
+  sessionWaitTool: s.boolean().default(false),
   maxPendingCalls: s.number().step(1).min(1).max(1024).default(32),
   maxTreeNodes: s.number().step(1).min(1).max(4096).default(256),
   maxTreeDepth: s.number().step(1).min(1).max(32).default(12),

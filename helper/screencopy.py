@@ -15,6 +15,8 @@ import time
 import desktop
 import foreign
 
+BUFFER_BUDGET = 128 * 1024 * 1024
+
 
 class Unsupported(Exception):
     """Fall back to grim on a compositor or format we cannot represent."""
@@ -31,11 +33,19 @@ class Identity(Exception):
 def validate(req):
     if not isinstance(req, dict) or req.get('area') not in ('window', 'output'):
         raise ValueError('Invalid capture area')
-    if 'live' in req or 'previous' in req or 'damage' in req:
+    if 'guard' in req and (req['guard'] is not True or req.get('live') is not True or
+                           'previous' in req or 'damage' in req):
+        raise ValueError('Invalid guard options')
+    if 'compare' in req and any(key in req for key in ('previous', 'damage', 'guard')):
+        raise ValueError('Invalid foreground comparison')
+    if 'trackChanges' in req and (req['trackChanges'] is not True or req.get('live') is not True or 'guard' in req):
+        raise ValueError('Invalid change tracking options')
+    if 'live' in req or 'previous' in req or 'damage' in req or 'compare' in req:
         if req.get('live') is not True or req.get('damage', True) is not True:
             raise ValueError('Invalid live options')
-        if 'previous' in req and (not isinstance(req['previous'], str) or not re.fullmatch('[0-9a-f]{64}', req['previous'])):
-            raise ValueError('Invalid previous digest')
+        for key in ('previous', 'compare'):
+            if key in req and (not isinstance(req[key], str) or not re.fullmatch('[0-9a-f]{64}', req[key])):
+                raise ValueError('Invalid previous digest')
     if req.get('transform', 'Normal') not in ('Normal', 'Flipped180'):
         raise Unsupported
     name = req.get('output')
@@ -58,7 +68,7 @@ def check_buffer(req, fmt, width, height, stride):
     # wl_shm ARGB/XRGB and ABGR/XBGR on little-endian Linux.
     if sys.byteorder != 'little' or fmt not in (0, 1, 0x34324241, 0x34324258):
         raise Unsupported
-    if min(width, height) < 1 or max(width, height) > 32767 or stride < width*4 or stride % 4 or stride*height > 128*1024*1024:
+    if min(width, height) < 1 or max(width, height) > 32767 or stride < width*4 or stride % 4 or stride*height > BUFFER_BUDGET:
         raise Limit
     # Each edge of a fractional-scale region can round by one pixel.
     if any(abs(measured - req[key]*req['scale']) > 2 for key, measured in [('width', width), ('height', height)]):
@@ -68,6 +78,21 @@ def check_buffer(req, fmt, width, height, stride):
 def capture_key(req, layout):
     return (req['output'], req['area'], req['x'], req['y'], req['width'], req['height'],
             req['outputWidth'], req['outputHeight'], req.get('transform', 'Normal'), float(req['scale']), *layout)
+
+
+def tile_signatures(pixels, width, height, stride, invert):
+    # Store only small per-tile summaries. Full-frame equality still uses rawDigest.
+    with memoryview(pixels) as data:
+        tiles = []
+        for row in range(4):
+            for col in range(4):
+                digest = hashlib.sha256()
+                left, right = col*width//4*4, (col+1)*width//4*4
+                for y in range(row*height//4, (row+1)*height//4):
+                    offset = (height-1-y if invert else y)*stride
+                    digest.update(data[offset+left:offset+right])
+                tiles.append(digest.digest())
+        return tiles
 
 
 def elapsed_ms(start):
@@ -138,13 +163,18 @@ class Source:
             raise Unsupported
         self.manager, self.shm = managers[0], pools[0]
         self.cache = None
+        self.spare = None
+        self.last_copy = None
+        self.tiles = {}
         self.registry.sync()
 
     def close(self):
-        cache = getattr(self, 'cache', None)
-        self.cache = None
-        if cache is not None:
-            self.drop(cache)
+        for slot in ('cache', 'spare'):
+            record = getattr(self, slot, None)
+            setattr(self, slot, None)
+            self.drop(record)
+        self.last_copy = None
+        self.tiles = {}
 
     @staticmethod
     def drop(record):
@@ -193,13 +223,25 @@ class Source:
 
     def acquire(self, fmt, width, height, stride, live):
         key = (fmt, width, height, stride)
-        old = getattr(self, 'cache', None)
-        self.cache = None
-        if live and old is not None and old['key'] == key and old['released'] and not old['closed']:
-            old['released'] = False
-            return old, True
-        if old is not None:
-            self.drop(old)
+        # ready ends this copy. wl_buffer.release may arrive in a later sync.
+        # Retain at most one other mapping while a new frame is being written.
+        reusable = None
+        records = (getattr(self, 'cache', None), getattr(self, 'spare', None))
+        self.cache = self.spare = None
+        for old in records:
+            if not old or old['closed']:
+                continue
+            if not live or old['key'] != key:
+                self.drop(old)
+            elif old['released'] and reusable is None:
+                reusable = old
+            elif self.spare is None and 2 * stride * height <= BUFFER_BUDGET:
+                self.spare = old
+            else:
+                self.drop(old)
+        if reusable is not None:
+            reusable['released'] = False
+            return reusable, True
         return self.create_buffer(fmt, width, height, stride), False
 
     def capture(self, req):
@@ -227,15 +269,25 @@ class Source:
             fmt, width, height, stride = layout[0]
             check_buffer(req, fmt, width, height, stride)
             live = req.get('live') is True
+            key = capture_key(req, layout[0])
             record, reused = self.acquire(fmt, width, height, stride, live)
+            completed = False
             try:
-                damage = live and req.get('damage') is True and bool(req.get('previous')) and getattr(self, 'version', 1) >= 2
+                # The host checks manager continuity. Also check the actual SHM layout,
+                # which is only known after this frame's buffer event.
+                damage = (live and req.get('damage') is True and bool(req.get('previous')) and self.version >= 2
+                          and self.last_copy in (None, (key, req['previous'])))
                 if damage:
                     frame.copy_with_damage(record['buffer'])
                     try:
                         self.registry.wait(lambda: done, 0.05)
                     except TimeoutError:
-                        return {'idle': True, 'captureMs': elapsed_ms(start), 'encodeMs': 0}, b''
+                        if self.globals != self.registry.advertised:
+                            raise Identity
+                        header = {'idle': True, 'captureMs': elapsed_ms(start), 'encodeMs': 0}
+                        if reused:
+                            header['bufferReused'] = True
+                        return header, b''
                 else:
                     frame.copy(record['buffer'])
                     self.registry.wait(lambda: done)
@@ -243,28 +295,50 @@ class Source:
                     raise Identity
                 if done != [True] or flags not in ([0], [1]):
                     raise Unsupported
+                completed = True
+                self.last_copy = None
                 if not live:
                     return encode(req, record['pixels'], fmt, width, height, stride, flags[0])
-                digest = hashlib.sha256(json.dumps([capture_key(req, layout[0]), flags[0]]).encode())
+                if req.get('guard') is True:
+                    # Intermediate steps never produce an image or a digest baseline.
+                    return dict(guard=True, width=req['width'], height=req['height'], captureMs=elapsed_ms(start),
+                                bufferReused=reused, encodeMs=0), b''
+                digest = hashlib.sha256(json.dumps([key, flags[0]]).encode())
                 digest.update(record['pixels'])
                 header = dict(rawDigest=digest.hexdigest(), captureMs=elapsed_ms(start), encodeMs=0)
+                self.last_copy = (key, header['rawDigest'])
                 if reused:
                     header['bufferReused'] = True
-                if header['rawDigest'] == req.get('previous'):
+                previous = req.get('compare', req.get('previous'))
+                if header['rawDigest'] == previous:
                     header['unchanged'] = True
                     return header, b''
+                if req.get('trackChanges') and min(width, height) >= 4:
+                    inverted = bool(flags[0]) ^ (req.get('transform') == 'Flipped180')
+                    old = self.tiles.get(previous)
+                    tiles = tile_signatures(record['pixels'], width, height, stride, inverted)
+                    if old and old[:2] == (key, inverted):
+                        mask = sum(1 << i for i, pair in enumerate(zip(old[2], tiles)) if pair[0] != pair[1])
+                        if mask:
+                            header['changeMask'] = mask
+                    self.tiles[header['rawDigest']] = (key, inverted, tiles)
+                    if len(self.tiles) > 8:
+                        del self.tiles[next(iter(self.tiles))]
+                    header['captureMs'] = elapsed_ms(start)
                 encoding = time.monotonic_ns()
                 data = encode(req, record['pixels'], fmt, width, height, stride, flags[0])
                 header.update(bytes=len(data), encodeMs=elapsed_ms(encoding))
                 return header, data
+            except BaseException:
+                completed = False
+                raise
             finally:
-                if live and record['released'] and not record['closed']:
-                    if getattr(self, 'cache', None) is None:
-                        self.cache = record
-                    else:
-                        self.drop(record)
+                if completed and live and not record['closed']:
+                    self.cache = record
                 else:
                     self.drop(record)
+                    self.drop(self.spare)
+                    self.spare = None
 
 
 def serve(reader, writer):

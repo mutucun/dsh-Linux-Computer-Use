@@ -1,13 +1,12 @@
 /** Pure geometry, environment parsing, schema validation and deterministic queue lifetime tests. */
 import { expect, it } from 'vitest'
+import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { frameFor, mapPoint, Window, type DesktopState } from '../src/state.ts'
 import { DesktopQueue } from '../src/commands.ts'
 import { Input } from '../src/backend.ts'
 import { SCROLL_UNITS_PER_LINE, scrollSteps } from '../src/input.ts'
 import { sessionEnvironment, Config } from '../src/index.ts'
-import { cropPng, decodePng, pngDimensions } from '../src/png.ts'
-import { KWinWindows } from '../src/windows/kwin.ts'
 
 function desktop(): DesktopState {
   return {
@@ -91,31 +90,42 @@ it('serializes calls, rejects overflow, cancels queued work and joins active tea
   await expect(queue.run(new AbortController().signal, async () => {})).rejects.toThrow('unloaded')
 })
 
-
-it('crops RGBA PNG scanlines to a KWin window rectangle', () => {
-  const data = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAHUlEQVR4nGNkYGD4b8QgwgDDLAw2IgwMDAhMWAAAn74Dg7oHwd0AAAAASUVORK5CYII=', 'base64')
-  expect(pngDimensions(data)).toEqual({ width: 4, height: 4 })
-  const cropped = decodePng(cropPng(data, { x: 1, y: 1, width: 2, height: 2, outputWidth: 4, outputHeight: 4 }))
-  expect(cropped.width).toBe(2)
-  expect(cropped.height).toBe(2)
-  expect([...cropped.data]).toEqual([50, 60, 40, 255, 100, 60, 60, 255, 50, 120, 60, 255, 100, 120, 80, 255])
+it.each(['cancel', 'deadline'])('releases a waiting slot on %s before active work exits', async mode => {
+  const queue = new DesktopQueue(3, 5_000)
+  const hold = Promise.withResolvers<void>()
+  const signal = new AbortController().signal
+  const cancel = new AbortController()
+  const order: string[] = []
+  const first = queue.run(signal, () => hold.promise)
+  await nextTurn()
+  const second = queue.run(signal, async () => { order.push('second') })
+  let reason = ''
+  const removed = queue.run(cancel.signal, async () => { order.push('removed') }, mode === 'deadline' ? 10 : 5_000)
+    .catch(error => { reason = error.name })
+  try {
+    if (mode === 'cancel') cancel.abort()
+    else await delay(40)
+    await nextTurn()
+    expect(reason).toBe(mode === 'cancel' ? 'AbortError' : 'TimeoutError')
+    const replacement = queue.run(signal, async () => { order.push('replacement') })
+    expect(order).toEqual([])
+    hold.resolve()
+    await Promise.all([first, second, removed, replacement])
+    expect(order).toEqual(['second', 'replacement'])
+    expect(queue.busy).toBe(false)
+  } finally { hold.resolve(); await Promise.allSettled([first, second, removed]); await queue.dispose() }
 })
 
-it('reads KWin windows, caches short probes and invalidates on focus', async () => {
-  const calls: string[][] = []
-  const uuid = '11111111-2222-3333-4444-555555555555'
-  const payload = { windows: [{ uuid, title: 'Editor', appId: 'org.test.Editor', pid: 42, x: 10, y: 20, width: 640, height: 480, minimized: false, active: true }],
-    active: uuid, cursor: { x: 5, y: 6 } }
-  const commands = { async run(args: string[]) {
-    calls.push(args)
-    return args.at(-2) === 'focus' ? JSON.stringify({ dispatched: true }) : JSON.stringify(payload)
-  } }
-  const kwin = new KWinWindows(commands, 'python3')
-  const first = await kwin.probe(AbortSignal.timeout(1_000))
-  expect(first.windows[0]).toMatchObject({ appId: 'org.test.Editor', active: true, x: 10 })
-  await kwin.probe(AbortSignal.timeout(1_000))
-  expect(calls).toHaveLength(1)
-  await expect(kwin.focus(uuid, AbortSignal.timeout(1_000))).resolves.toEqual({ dispatched: true })
-  await kwin.probe(AbortSignal.timeout(1_000))
-  expect(calls.filter(args => args.at(-2) !== 'focus')).toHaveLength(2)
+it('does not release an active slot while cancellation cleanup is in progress', async () => {
+  const queue = new DesktopQueue(1, 5_000)
+  const hold = Promise.withResolvers<void>()
+  const controller = new AbortController()
+  const first = queue.run(controller.signal, async signal => { await hold.promise; signal.throwIfAborted() })
+  await nextTurn()
+  controller.abort()
+  const rejected = expect(first).rejects.toMatchObject({ name: 'AbortError' })
+  try {
+    await expect(queue.run(new AbortController().signal, async () => {})).rejects.toThrow('full')
+    expect(queue.busy).toBe(true)
+  } finally { hold.resolve(); await rejected; await queue.dispose() }
 })

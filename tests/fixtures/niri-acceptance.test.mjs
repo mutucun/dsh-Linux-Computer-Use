@@ -7,8 +7,10 @@ import { test } from 'node:test'
 import { DesktopBackend } from '../../dist/backend.js'
 import { createTools } from '../../dist/tools.js'
 import { NiriWindows } from '../../dist/windows/niri.js'
+import { WaylandDesktop } from '../../dist/desktops/wayland.js'
+import { countTransport } from '../../dist/helper.js'
 
-async function replay(t, { positioned = false, replace = false, mode = 'screencopy' } = {}) {
+async function replay(t, { positioned = false, replace = false, mode = 'screencopy', batch = false, observe = false, keyboard = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'niri-acceptance-test-'))
   const app = join(root, 'app', 'state.json')
   const verdict = join(root, 'acceptance.json')
@@ -30,6 +32,7 @@ async function replay(t, { positioned = false, replace = false, mode = 'screenco
     return { dispatched: true }
   })
   const click = async () => { fixture.count++; await publish() }
+  let selectAll = false
   const desktop = {
     name: 'niri', initialize: async () => ({}), transport: () => ({ inventory: 'ipc', capture: mode }),
     async state() {
@@ -41,16 +44,54 @@ async function replay(t, { positioned = false, replace = false, mode = 'screenco
       await layer.action(request, signal)
       if (replace && request.action === 'focus') window.pid++
     },
-    async capture(frame) { areas.push(frame.area); return Buffer.from('synthetic frame') },
+    async capture(frame) { areas.push(frame.area); return Buffer.from(`synthetic frame ${frame.width} ${frame.height}`) },
     async type(text) { fixture.text = text; await publish() },
+    prepareKeyboard(action) {
+      if (!keyboard) return undefined
+      if (action.kind === 'text') {
+        if (!/^[ -~]{1,256}$/.test(action.text)) return undefined
+        return async () => { countTransport('keyboardDispatches'); fixture.text += action.text; await publish() }
+      }
+      if (action.kind === 'key' && ['BackSpace', 'a'].includes(action.key)) {
+        return async () => {
+          countTransport('keyboardDispatches')
+          if (action.key === 'a' && action.modifiers.includes('ctrl')) selectAll = true
+          else if (action.key === 'BackSpace') {
+            if (selectAll) { fixture.text = ''; selectAll = false } else fixture.text = fixture.text.slice(0, -1)
+          }
+          await publish()
+        }
+      }
+      return undefined
+    },
     async pointer({ point }) { assert.deepEqual(point, { x: 60, y: 40 }); await click() },
     tree: async () => ({ nodes: [{ name: 'Increment counter', role: 'button', path: [0], actions: ['click'] }], truncated: false }),
     async activate() { await click(); return { dispatched: true } },
   }
   const config = { allowedAppIds: [], readOnly: { get: () => false }, accessibility: true,
     maxPendingCalls: 8, commandTimeoutMs: 5000, snapshotTtlMs: 30000, maxSnapshots: 16, maxTextLength: 100, maxImageBytes: 1024 }
-  const backend = new DesktopBackend({}, config, { saveImage: async () => ({ attachmentId: 'fixture',
-    mediaType: 'image/png', bytes: 15, width: 640, height: 420 }) }, desktop)
+  const moves = []
+  if (batch) {
+    const clickPointer = desktop.pointer
+    desktop.pointer = async event => {
+      if (event.kind === 'move') moves.push(event.point)
+      else await clickPointer(event)
+    }
+    if (mode === 'screencopy') {
+      const native = new WaylandDesktop({}, { ...config, waylandCapture: mode },
+        async () => ({ protocols: { zwlr_screencopy_manager_v1: 3 }, outputs: ['winit'], accessibility: false }),
+        { name: 'niri', initialize: async () => {} }, () => ({ close: async () => {},
+          capture: async (frame, signal, hint) => hint.guard ? { guard: true, captureMs: 1, encodeMs: 0 }
+            : { png: await desktop.capture(frame, signal), captureMs: 2, encodeMs: 1 } }))
+      await native.initialize(AbortSignal.timeout(2000))
+      desktop.captureLive = native.captureLive.bind(native)
+      desktop.dispose = native.dispose.bind(native)
+    }
+  }
+  const backend = new DesktopBackend({}, config, { saveImage: async ({ data }) => {
+    const [, , width, height] = data.toString().split(' ')
+    return { attachmentId: 'fixture', mediaType: 'image/png', bytes: data.length, width: Number(width), height: Number(height) }
+  } }, desktop)
   t.after(async () => {
     await backend.dispose()
     await unlink(app)
@@ -70,14 +111,36 @@ async function replay(t, { positioned = false, replace = false, mode = 'screenco
   const previous = process.env
   try {
     process.env = { SWAY_ACCEPTANCE_ROOT: root, SWAY_ACCEPTANCE_PROVIDER: 'niri', SWAY_ACCEPTANCE_CAPTURE: mode }
+    if (batch) process.env.SWAY_ACCEPTANCE_BATCH = '1'
+    if (observe) process.env.SWAY_ACCEPTANCE_OBSERVE = '1'
+    if (keyboard) process.env.SWAY_ACCEPTANCE_KEYBOARD = '1'
     const { apply } = await import(`./sway-acceptance.mjs?case=${t.name}`)
     await apply(ctx)
   } finally { process.env = previous }
   const result = JSON.parse(await readFile(verdict, 'utf8'))
-  return { result, actions, areas, fixture }
+  return { result, actions, areas, fixture, moves }
 }
 
 for (const mode of ['screencopy', 'grim']) {
+  test(`region, visible window and postcondition on ${mode} use the selected session`, async t => {
+    const { result, fixture } = await replay(t, { mode, observe: true, batch: true })
+    assert.equal(result.ok, true, result.steps.at(-1).error)
+    assert.equal(fixture.count, 3)
+    const report = result.steps.find(item => item.step === 'live-observe')
+    assert.equal(report.detail.matched, true)
+    assert.equal(report.detail.width, 32)
+  })
+
+  test(`optional three-move batch on ${mode} reports intermediate frames and preserves the counter`, async t => {
+    const { result, fixture, moves } = await replay(t, { mode, batch: true })
+    assert.equal(result.ok, true, result.steps.at(-1).error)
+    assert.deepEqual(moves, [61, 62, 60].map(x => ({ x, y: 40 })))
+    assert.equal(fixture.count, 3)
+    const stats = result.steps.find(item => item.step === 'live-batch').detail
+    assert.equal(stats.intermediateFrames, 2)
+    assert.equal(stats.skippedEncodes, mode === 'screencopy' ? 2 : 0)
+  })
+
   test(`a focused tiled fixture gains a window origin before ${mode} capture`, async t => {
     const { result, actions, areas, fixture } = await replay(t, { mode })
     assert.equal(result.ok, true, result.steps.at(-1).error)
@@ -101,4 +164,18 @@ test('a replacement fixture is rejected before floating or capturing it', async 
   assert.match(result.steps.at(-1).error, /identity/)
   assert.deepEqual(actions, [{ FocusWindow: { id: 2 } }])
   assert.deepEqual(areas, [])
+})
+
+test('optional keyboard check types and clears with persistent dispatches only', async t => {
+  const { result, fixture } = await replay(t, { keyboard: true })
+  assert.equal(result.ok, true, result.steps.at(-1).error)
+  assert.equal(fixture.text, '你好 sway')
+  assert.equal(fixture.count, 3)
+  const typed = result.steps.find(item => item.step === 'keyboard-type')
+  const cleared = result.steps.find(item => item.step === 'keyboard-clear')
+  assert(typed && cleared, 'missing keyboard check steps')
+  assert.equal(typed.detail.wtypeStarts, 0)
+  assert.equal(cleared.detail.wtypeStarts, 0)
+  assert(typed.detail.keyboardDispatches >= 1)
+  assert(cleared.detail.keyboardDispatches >= typed.detail.keyboardDispatches + 3)
 })

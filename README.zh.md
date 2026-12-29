@@ -29,7 +29,7 @@
 - **一个插件，六种桌面路径。** `compositor: auto` 依次识别 niri、Sway、Hyprland、GNOME/KDE 门户，最后尝试通用 Wayland。
 - **官方 DSH CUA provider。** `cua.listApps()`、`getApp()`、`getWindows()`、`getScreenshot()`、无障碍树和结构化输入，共用 DSH 的授权与 Agent 生命周期。
 - **默认安全。** 未显式开启前保持只读；输入要求当前前台窗口的新截图；每个 `snapshotId` 只能使用一次。
-- **测试覆盖。** 常规检查包含 147 个 TypeScript 测试、52 个 Python 测试，另有 niri、Sway、通用 Wayland、Hyprland、X11 隔离验收脚本。
+- **测试覆盖。** 常规检查包含 231 个 TypeScript 测试、73 个 Python 测试，另有 niri、Sway、通用 Wayland、Hyprland、X11 隔离验收脚本。
 - **MIT 开源，保留上游署名。** niri 基础实现来自 [stevessr/dsh-niri](https://github.com/stevessr/dsh-niri/tree/2fa34ea7b97059b10c115b4a69194d5c53b9d2f2)，沿用其 MIT 许可。
 
 ## 安装
@@ -42,9 +42,15 @@
 sudo pacman -S --needed niri grim wtype python-gobject at-spi2-core
 ```
 
-从 v0.13.1 起，安装包内的 Wayland 输入助手可在同一进程中连续处理指针请求和显示连接身份检查，空闲 30 秒后退出。键盘输入仍使用 `wtype`。
+从 v0.13.1 起，安装包内的 Wayland 输入助手可在同一进程中连续处理指针请求和显示连接身份检查，空闲 30 秒后退出。键盘输入默认仍使用 `wtype`。
+
+v0.14.0 的实时会话会按目标过滤 niri 事件。原生 Wayland 采集在画面不变时复用本会话的附件，批量输入只给最后一帧编码 PNG。调用 `computer_session_frame` 时传入 `includeStats: true` 可查看各阶段耗时、助手启动和回退次数。
 
 niri 默认复用只读 IPC 和事件通知。助手解释器能导入 `cairo` 时，`waylandCapture: auto` 会尝试用常驻助手按需采集、编码前判重并复用共享内存缓冲区，通过管道传回 PNG。请保留 `grim` 以便回退。设 `niriIpc: false` 和 `waylandCapture: grim` 可恢复命令行路径，详见[配置说明](docs/configuration.md)。
+
+v0.17.0 可在支持的 Wayland 会话显式设置 `waylandKeyboard: persistent`，让常驻输入助手处理短可打印 ASCII 文本、按键和快捷键。中文、长文本、自定义 `wtypeCommand` 或无法准备的按键会在派发前保留 `wtype` 路径；已经派发的按键失败后不会重放。共享内存缓冲只有在合成器确认释放后才会复用，保留映射总量不超过 128 MiB。
+
+v0.18.0 在 KDE Plasma Wayland 增加可选的 `kdeWindows: true`。用户通过 portal 选择共享显示器并授权后，才会读取当前桌面中完整位于该显示器内的 KWin 窗口、焦点和光标；支持窗口级区域截图、焦点切换和受限输入。其他显示器或虚拟桌面、被遮挡/最小化窗口以及无法确认的几何信息不会猜测，默认 `false` 保持原行为。详见[配置说明](docs/configuration.md)。
 
 X11 需要 `xdotool`、ImageMagick 的 `import` 和 `xrandr`。GNOME、KDE 及没有 wlroots 专用输入协议的 Wayland 桌面使用 `xdg-desktop-portal`、PipeWire、GStreamer 和 `python-gobject`，首次选择屏幕或输入设备时会显示系统授权对话框。
 
@@ -61,8 +67,8 @@ dsh plugin --profile web add dsh-linux-computer-use
 或下载 Release 附件后，在安装包所在目录执行：
 
 ```sh
-curl -fLO https://github.com/mutucun/dsh-Linux-Computer-Use/releases/download/v0.13.1/dsh-linux-computer-use-0.13.1.tgz
-dsh plugin --profile web add "$PWD/dsh-linux-computer-use-0.13.1.tgz"
+curl -fLO https://github.com/mutucun/dsh-Linux-Computer-Use/releases/download/v0.18.0/dsh-linux-computer-use-0.18.0.tgz
+dsh plugin --profile web add "$PWD/dsh-linux-computer-use-0.18.0.tgz"
 ```
 
 也可以在 [dsh-market](https://github.com/dsh-market/dsh-market) 中打开 **Plugins → Discover**，搜索 `dsh-Linux-Computer-Use` 安装。从源码构建可执行 `pnpm install --frozen-lockfile` 和 `pnpm pack --pack-destination .`。
@@ -105,12 +111,15 @@ dsh plugin --profile web add "$PWD/dsh-linux-computer-use-0.13.1.tgz"
 | `niri_activate` | 调用该树中元素声明的动作。 |
 | `computer_session_start` | 启动按 Agent 隔离的最新帧桌面会话。 |
 | `computer_session_frame` | 复查旧帧并返回最新截图。传 `includeStats: true` 可查看实际采集路径、耗时和计数。 |
-| `computer_session_action` | 在当前帧上按顺序执行动作批次，并返回下一帧。 |
+| `computer_session_action` | 按顺序执行批次，可用 `expect` 检查结果，等待期间不会重复派发输入。 |
+| `computer_session_wait` | 配置 `sessionWaitTool` 后可单独等待窗口、控件、画面变化或稳定。观察和读帧也支持 `waitFor`。 |
 | `computer_session_stop` | 停止实时会话并释放刷新定时器。 |
 
 输入需要显式开启。开启后建议先在临时应用中验证。整屏截图可能包含其他窗口，整屏上的坐标也可以点到它们。截图返回的 `snapshotId` 只允许一次输入，操作后应重新观察当前状态。截图附件由 DSH profile 保留。
 
 ## 实时桌面会话
+
+`niri_capture` 和 `computer_session_start` 支持相对选区的逻辑坐标 `region`。输入使用返回图片的像素。启动会话时设 `trackChanges: true` 可获取 `changedRegions` 提示。
 
 用 `computer_session_start` 创建按 Agent 隔离的会话，用 `computer_session_frame` 读取最新帧，调用 `computer_session_action` 执行动作，最后用 `computer_session_stop` 停止。会话空闲 30 秒后自动释放。后台刷新时画面和窗口不变可沿用 `frameId`，每次采集仍会更新一次性 `snapshotId`。操作后请使用返回的新帧，采集失败时先确认当前状态再继续输入。详见[实时桌面会话](docs/live-session.md)。语音、连续 Agent 循环和屏幕标注见[宿主集成说明](docs/skydive-host.md)。
 
@@ -145,3 +154,5 @@ dsh plugin --profile web add "$PWD/dsh-linux-computer-use-0.13.1.tgz"
 各后端分别验证截图、窗口定位和输入。GNOME/KDE 的真实系统授权对话框仍需要在对应会话手动确认，能力报告会明确列出降级项。发行及市场收录流程见[发布清单](docs/releasing.md)。
 
 上游 [stevessr/dsh-niri](https://github.com/stevessr/dsh-niri/tree/2fa34ea7b97059b10c115b4a69194d5c53b9d2f2) **只支持 niri**。本项目参考并复用了它的 niri 实现——窗口与坐标模型、命令执行、工具定义和 Python Wayland helper 都源自该项目，原 [MIT 许可与署名](LICENSE) 一并保留——并在其上扩展了 Sway、Hyprland、通用 Wayland、X11 和桌面门户适配器，以及 Python 环境自动准备、DSH 组合包封装和 Linux 能力探测。
+
+KDE/KWin 窗口支持基于 [zhdzh-good 的 PR #5](https://github.com/mutucun/dsh-Linux-Computer-Use/pull/5) 与原始提交 `e7c429d`；适配后继续保留原作者的工作与署名。

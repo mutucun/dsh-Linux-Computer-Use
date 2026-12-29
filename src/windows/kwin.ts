@@ -1,50 +1,42 @@
-/** KDE/KWin window inventory over the session bus for the portal adapter. */
+/** KDE window projection, adapted from zhdzh-good's PR #5. No cached observations. */
 import { z } from 'zod'
-import { fileURLToPath } from 'node:url'
-import type { Commands } from '../commands.ts'
+import { windowOnOutput } from '../windows.ts'
+import { targetId } from './generic.ts'
+import type { DesktopState } from '../state.ts'
 
-const helperPath = fileURLToPath(new URL('../../helper/kwin.py', import.meta.url))
-const Win = z.object({
-  uuid: z.string().min(1), title: z.string().nullable().optional(), appId: z.string().nullable().optional(),
-  pid: z.number().int().nullable().optional(), x: z.number(), y: z.number(), width: z.number(), height: z.number(),
-  minimized: z.boolean().optional(), active: z.boolean().optional(),
-})
-const Probe = z.object({
-  windows: z.array(Win), active: z.string().nullable().optional(),
-  cursor: z.object({ x: z.number(), y: z.number() }).nullable().optional(),
-})
-const Dispatched = z.object({ dispatched: z.literal(true) })
-type ProbeValue = z.infer<typeof Probe>
+const coordinate = z.number().int().min(-2147483648).max(2147483647)
+const size = z.number().int().positive().max(2147483647)
+const point = { x: coordinate, y: coordinate }
+const rect = { ...point, width: size, height: size }
+const text = z.string().max(512)
+const Item = z.object({ ...rect, uuid: z.guid(), appId: text.min(1), title: text, pid: size,
+  active: z.boolean(), clear: z.boolean() })
+const Inventory = z.object({ output: z.object({ ...rect, name: text.min(1) }), desktop: text.min(1), activity: text,
+  windows: z.array(Item).max(512), cursor: z.object(point).nullable() })
+export type KWinTarget = z.infer<typeof Item>
 
-/** KWin focuses and geometry feed input guards, so keep the cache short. */
-const CACHE_MS = 1_500
-
-export class KWinWindows {
-  private cache: { at: number; value: ProbeValue } | undefined
-  constructor(private readonly commands: Commands, private readonly python: string) {}
-
-  async probe(signal: AbortSignal, fresh = false): Promise<ProbeValue> {
-    if (!fresh && this.cache && Date.now() - this.cache.at < CACHE_MS) return this.cache.value
-    const output = await this.commands.run([this.python, helperPath], signal)
-    const value = Probe.parse(JSON.parse(output.trim().split('\n').at(-1) ?? '{}') as unknown)
-    this.cache = { at: Date.now(), value }
-    return value
+/** Only publish the current desktop on the one monitor selected in this grant. */
+export function projectKWin(raw: unknown, grant: { sessionId: string; width: number; height: number; position?: number[] | undefined }) {
+  const parsed = Inventory.safeParse(raw)
+  if (!parsed.success) return
+  const { output, desktop, activity, windows: items, cursor } = parsed.data
+  if (!grant.position || output.width !== grant.width || output.height !== grant.height ||
+      output.x !== grant.position[0] || output.y !== grant.position[1]) return
+  const targets = new Map<number, KWinTarget>()
+  const windows: DesktopState['windows'] = []
+  const scope = JSON.stringify([grant.sessionId, output.name, output.x, output.y, desktop, activity])
+  const workspaceId = targetId('kwin-desktop', scope)
+  const inside = (x: number, y: number, w = 1, h = 1) => x >= output.x && y >= output.y &&
+    x + w <= output.x + grant.width && y + h <= output.y + grant.height
+  if (items.filter(item => item.active).length > 1) return
+  for (const item of items) {
+    const id = targetId('kwin', scope + item.uuid.toLowerCase())
+    if (targets.has(id) || !inside(item.x, item.y, item.width, item.height)) return
+    targets.set(id, item)
+    windows.push({ ...windowOnOutput({ id, title: item.title, appId: item.appId, pid: item.pid, workspaceId,
+      focused: item.active, output, rect: item }), targetKind: 'kwin', sessionId: grant.sessionId, visible: item.clear })
   }
-
-  async detect(signal: AbortSignal): Promise<boolean> {
-    try {
-      await this.probe(signal, true)
-      return true
-    } catch {
-      return false
-    }
-  }
-
-  async focus(uuid: string, signal: AbortSignal): Promise<{ dispatched: true }> {
-    const output = await this.commands.run([this.python, helperPath, 'focus', uuid], signal)
-    const value = Dispatched.parse(JSON.parse(output.trim().split('\n').at(-1) ?? '{}') as unknown)
-    this.cache = undefined
-    return value
-  }
-
+  const pointer = cursor && inside(cursor.x, cursor.y) ? ` cursor=(${cursor.x - output.x},${cursor.y - output.y})` : ''
+  return { targets, windows, workspace: { id: workspaceId, idx: 1, name: null, output: 'Shared monitor', is_active: true },
+    notice: `KWin: ${windows.length} window(s) on the selected monitor.${pointer} Focus an unobstructed window before capture.` }
 }

@@ -32,6 +32,23 @@ class Node:
 
 
 class HelperTests(unittest.TestCase):
+    def test_wait_visibility_filters_hidden_controls_without_bypassing_traversal_limits(self):
+        shown = Node('Available')
+        hidden = Node('Hidden')
+        root = Node('Target', children=[hidden, shown])
+        for node in [root, hidden, shown]:
+            node.get_state_set = lambda node=node: types.SimpleNamespace(contains=lambda state: node is not hidden)
+        tree = Node('Desktop', children=[Node('App', children=[root])])
+        atspi = types.SimpleNamespace(get_desktop=lambda _: tree, set_timeout=lambda *_: None,
+                                      StateType=types.SimpleNamespace(SHOWING=1, VISIBLE=2))
+        modules = {'gi': types.SimpleNamespace(require_version=lambda *_: None), 'gi.repository': types.SimpleNamespace(Atspi=atspi)}
+        request = dict(pid=42, title='Target', timeoutMs=1000, maxTextLength=100, maxNodes=3, maxDepth=12,
+                       operation='tree', visibleOnly=True)
+        with patch.dict(sys.modules, modules):
+            result = desktop.accessibility(request)
+            self.assertEqual([n['name'] for n in result['nodes']], ['Target', 'Available'])
+            self.assertTrue(desktop.accessibility(dict(request, maxNodes=2))['truncated'])
+
     def test_accessibility_inventory_keeps_only_unique_pid_title_pairs(self):
         desktop_node = Node('Desktop', children=[Node('App', children=[Node('Repeated'), Node('Unique'), Node('Repeated')]),
                                                 Node('Other', children=[Node('Unique')], pid=8)])

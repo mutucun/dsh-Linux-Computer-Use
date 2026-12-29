@@ -278,11 +278,19 @@ def accessibility(request):
 
     queue, nodes = [(root, [])], []
     truncated = False
-    while queue and len(nodes) < request["maxNodes"]:
+    visited = 0
+    while queue and visited < request["maxNodes"]:
         node, path = queue.pop(0)
-        nodes.append(describe(node, path))
+        visited += 1
+        if request.get('visibleOnly'):
+            states = node.get_state_set()
+            visible = states.contains(Atspi.StateType.SHOWING) and states.contains(Atspi.StateType.VISIBLE)
+        else:
+            visible = True
+        if visible:
+            nodes.append(describe(node, path))
         count = node.get_child_count()
-        remaining = request["maxNodes"] - len(nodes) - len(queue)
+        remaining = request["maxNodes"] - visited - len(queue)
         if len(path) < request["maxDepth"]:
             for index in range(min(count, max(0, remaining))):
                 queue.append((node.get_child_at_index(index), path + [index]))

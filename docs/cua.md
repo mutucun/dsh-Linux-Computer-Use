@@ -27,6 +27,7 @@ cua.getApp(appId)
 - 通用 Wayland 使用 foreign-toplevel。缺少窗口矩形时，请用 `niri_capture` 显式指定 `area: output`。官方 CUA 窗口截图不会自动扩大到整个屏幕。
 - X11 使用 EWMH/RandR、XTest 和 ImageMagick `import`。
 - Portal 使用 ScreenCast/RemoteDesktop 和 PipeWire。第一次屏幕或输入请求由系统弹出授权。
+- KDE Plasma Wayland 显式使用 `kdeWindows: true` 并完成门户选屏后，CUA 的 `listWindows` 能看到当前桌面中完整位于所选显示器的 KWin 窗口；窗口截图的 `pixelWidth`/`pixelHeight` 取实际 PNG 像素，`bounds` 仍使用逻辑窗口坐标。窗口级 CUA 输入要求目标聚焦且无遮挡；`sendKeyEvent` 和 `toggleMouse` 在该 KDE 窗口模式下会拒绝，以免绕过窗口绑定使用全局 AT-SPI 事件。AT-SPI 目标选择与动作仍沿用既有的 `accessibilityTargets` 路径。
 - AT-SPI 元素操作仍复用 Linux helper。generic Wayland 没有 PID 时使用唯一的 PID/标题目标列表。
 
 ## 兼容和生命周期

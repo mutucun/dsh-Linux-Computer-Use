@@ -41,29 +41,49 @@ export class LocalCommands implements Commands {
 
 /** Serialize one desktop provider across Agents, including shutdown and queued cancellation. */
 export class DesktopQueue {
-  private tail: Promise<void> = Promise.resolve()
-  private pending = 0
+  private readonly waiting = new Set<() => Promise<void>>()
+  private draining?: Promise<void>
+  private running = false
   private readonly lifetime = new AbortController()
   constructor(private readonly limit: number, private readonly timeoutMs: number) {}
   /** Background refreshes must yield to active and queued foreground work. */
-  get busy() { return this.pending > 0 }
+  get busy() { return this.running || this.waiting.size > 0 }
+  get signal(): AbortSignal { return this.lifetime.signal }
   /** Queue one action; cancelled queued work never starts.
    * @param signal - owning tool invocation's signal.
    * @param body - one complete observation or action.
    * @returns the body's result without suppressing failure.
    */
   run<T>(signal: AbortSignal, body: (signal: AbortSignal) => Promise<T>, timeoutMs = this.timeoutMs): Promise<T> {
-    if (this.pending >= this.limit) return Promise.reject(new Error('Niri action queue is full'))
     const combined = AbortSignal.any([signal, this.lifetime.signal, AbortSignal.timeout(timeoutMs)])
-    this.pending++
-    const task = this.tail.then(() => { combined.throwIfAborted(); return body(combined) }).finally(() => { this.pending-- })
-    // Only the drain chain contains failures; the caller receives the rejecting task.
-    this.tail = task.then(() => {}, () => {})
-    return task
+    if (combined.aborted) return Promise.reject(combined.reason)
+    if (this.waiting.size + Number(this.running) >= this.limit) return Promise.reject(new Error('Niri action queue is full'))
+    return new Promise<T>((resolve, reject) => {
+      const cancel = () => {
+        if (this.waiting.delete(start)) reject(combined.reason)
+      }
+      const start = async () => {
+        combined.removeEventListener('abort', cancel)
+        // Once dispatched, hold the slot until the operation finishes cleanup.
+        this.running = true
+        try { combined.throwIfAborted(); resolve(await body(combined)) }
+        catch (error) { reject(error) }
+        finally { this.running = false }
+      }
+      this.waiting.add(start)
+      combined.addEventListener('abort', cancel, { once: true })
+      this.draining ??= Promise.resolve().then(async () => {
+        for (const next of this.waiting) {
+          this.waiting.delete(next)
+          await next()
+        }
+        delete this.draining
+      })
+    })
   }
   /** Abort queued/active work and wait for every owned command and callback. */
   async dispose(): Promise<void> {
     this.lifetime.abort(new Error('Niri provider unloaded'))
-    await this.tail
+    await this.draining
   }
 }

@@ -23,6 +23,17 @@ REQUEST = 'org.freedesktop.portal.Request'
 KWIN = 'org.kde.KWin'
 HELPER = Path(__file__).resolve().parents[1] / 'helper'
 V = GLib.Variant
+SCRIPTING = 'org.kde.kwin.Scripting'
+SCRIPT = 'org.kde.kwin.Script'
+WINDOW = '11111111-2222-4333-8444-555555555555'
+RUN_SCRIPT = '''
+const { script, workspace } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'))
+workspace.activeWindow = workspace.stackingOrder.find(w => w.internalId === workspace.activeId) ?? null
+workspace.currentDesktopForScreen = screen => screen.desktop
+let report
+require('node:vm').runInNewContext(script, { workspace, callDBus(...args) { report = args } }, {timeout: 400})
+process.stdout.write(JSON.stringify([report, workspace.activeWindow?.internalId]))
+'''
 SYNTHETIC = '''
 import os, portal, gi
 gi.require_version('Gst', '1.0')
@@ -30,6 +41,9 @@ from gi.repository import Gst
 def synthetic(fd, node, serial):
     assert os.fstat(fd).st_rdev == os.stat(os.devnull).st_rdev
     assert (node, serial) == (17, 12345678901)
+    if os.environ.get('DSH_TEST_FRACTIONAL_STREAM') == '1':
+        return Gst.parse_bin_from_description('videotestsrc is-live=true pattern=black ! '
+                                              'capsfilter caps="video/x-raw,width=2160,height=1440,framerate=5/1"', True)
     source = Gst.ElementFactory.make('videotestsrc')
     source.set_property('is-live', True)
     return source
@@ -192,6 +206,204 @@ class PortalTests(unittest.TestCase):
         self.assertTrue(self.call('open', input=False)['ok'])
         self.assertTrue(self.call('status')['result']['active'])
 
+    def kwin_service(self):
+        self.info['position'] = V('(ii)', (-160, 20))
+        self.scripts = []
+        self.unloaded = []
+        self.workspace = dict(screens=[dict(name='Left', geometry=dict(x=-160, y=20, width=160, height=120), desktop=dict(id='1')),
+                                       dict(name='Right', geometry=dict(x=0, y=0, width=160, height=120), desktop=dict(id='2'))],
+                              currentDesktop=dict(id='2'), currentActivity='writing', cursorPos=dict(x=-145, y=40), activeId=WINDOW,
+                              stackingOrder=[dict(internalId=WINDOW, resourceClass='editor', caption='Test', normalWindow=True,
+                                                  desktops=[dict(id='1')], activities=['writing'], pid=15, opacity=1,
+                                                  hidden=False, minimized=False, deleted=False, move=False, resize=False,
+                                                  frameGeometry=dict(x=-150, y=30, width=80, height=60))])
+        xml = f'''<node><interface name="{SCRIPTING}">
+          <method name="loadScript"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="i" direction="out"/></method>
+          <method name="unloadScript"><arg type="s" direction="in"/><arg type="b" direction="out"/></method>
+        </interface><interface name="{SCRIPT}"><method name="run"/></interface></node>'''
+        node = Gio.DBusNodeInfo.new_for_xml(xml)
+        for name, path in [(SCRIPTING, '/Scripting'), (SCRIPT, '/Scripting/Script37')]:
+            registration = self.connection.register_object(path, node.lookup_interface(name), self.kwin_method, None, None)
+            self.addCleanup(self.connection.unregister_object, registration)
+
+    def kwin_method(self, bus, sender, path, interface, method, args, invocation):
+        if method == 'loadScript':
+            filename, plugin = args.unpack()
+            self.scripts.append((Path(filename), plugin))
+            invocation.return_value(V('(i)', (37,)))
+        elif method == 'unloadScript':
+            self.unloaded.append(args.unpack()[0])
+            invocation.return_value(V('(b)', (True,)))
+        elif method == 'run':
+            try:
+                script = self.scripts[-1][0].read_text()
+                response = subprocess.run(['node', '-e', RUN_SCRIPT], input=json.dumps(dict(script=script, workspace=self.workspace)),
+                                          capture_output=True, text=True, timeout=2, check=True)
+                report, self.workspace['activeId'] = json.loads(response.stdout)
+                dest, obj, iface, member, payload = report
+                if dest != sender:
+                    raise ValueError('Expected private D-Bus destination')
+                bus.call(dest, obj, iface, member, V('(s)', (payload,)), None, Gio.DBusCallFlags.NONE, 1000, None, None)
+                invocation.return_value(None)
+            except Exception as exc:
+                invocation.return_dbus_error('org.kde.kwin.TestError', str(exc))
+
+    def test_kwin_script_uses_granted_monitor_and_private_bus_after_consent(self):
+        self.kwin_service()
+        self.launch('-c', SYNTHETIC)
+        self.assertTrue(self.call('probe')['ok'])
+        self.assertEqual(self.call('status', windows=True)['result'], {'active': False})
+        self.assertFalse(self.scripts)
+        grant = self.call('open', input=False, kdeWindows=True)['result']
+        self.assertEqual(grant.get('position'), [-160, 20])
+        result = self.call('status', windows=True)['result']
+        self.assertEqual(result['kwin']['output']['name'], 'Left')
+        self.assertEqual(result['kwin']['desktop'], '1')
+        self.assertEqual(result['kwin']['cursor'], dict(x=-145, y=40))
+        item, = result['kwin']['windows']
+        self.assertEqual(item, dict(uuid=WINDOW, title='Test', appId='editor', active=True, clear=True,
+                                    x=-150, y=30, width=80, height=60, pid=15))
+        self.assertFalse(self.call('focus', target=item)['ok'])
+        self.assertTrue(self.scripts)
+        self.assertEqual(self.unloaded, [name for path, name in self.scripts])
+        self.assertFalse(any(path.exists() for path, _ in self.scripts))
+
+    def test_kwin_rechecks_stacking_focus_and_crop_at_dispatch(self):
+        self.kwin_service()
+        self.launch('-c', SYNTHETIC)
+        self.assertTrue(self.call('open', input=True, kdeWindows=True)['ok'])
+        stack = self.workspace['stackingOrder']
+        self.workspace['activeId'] = None
+        item, = self.call('status', windows=True)['result']['kwin']['windows']
+        self.assertFalse(item['active'])
+        self.assertTrue(self.call('focus', target=item)['ok'])
+        self.assertEqual(self.workspace['activeId'], WINDOW)
+        item, = self.call('status', windows=True)['result']['kwin']['windows']
+        self.assertTrue(item['active'])
+        with tempfile.TemporaryDirectory() as directory:
+            frame = Path(directory, 'sample.png')
+            request = dict(path=str(frame), target=item, maxBytes=1000000)
+            self.assertFalse(self.call('capture', **request)['ok'])
+            self.assertFalse(self.call('capture', **request, region=dict(x=9, y=10, width=5, height=5))['ok'])
+            self.assertFalse(frame.exists())
+            self.assertTrue(self.call('capture', **request, region=dict(x=10, y=10, width=80, height=60))['ok'])
+            self.assertEqual(frame.read_bytes()[16:24], bytes.fromhex('000000a000000078'))
+        self.assertFalse(self.call('pointer', target=item, kind='drag', x=15, y=15, toX=100, toY=20)['ok'])
+        self.assertTrue(self.call('pointer', target=item, kind='move', x=15, y=15)['ok'])
+        sent = len(self.methods)
+        stack.append(dict(stack[0], normalWindow=False, internalId='00000000-0000-4000-8000-000000000003'))
+        self.assertFalse(self.call('type', target=item, text='unexpected')['ok'])
+        covered, = self.call('status', windows=True)['result']['kwin']['windows']
+        self.assertFalse(covered['clear'])
+        self.assertFalse(self.call('key', target=covered, key='Return')['ok'])
+        stack.pop()
+        self.assertEqual(self.call('status', windows=True)['result']['kwin']['windows'], [item])
+        self.workspace['activeId'] = None
+        self.assertFalse(self.call('pointer', target=item, kind='click', x=15, y=15)['ok'])
+        self.assertEqual(len(self.methods), sent)
+        self.assertEqual(len(self.scripts), len(self.unloaded))
+
+    def test_kwin_excludes_other_screens_desktops_activities_and_unsafe_rectangles(self):
+        self.kwin_service()
+        self.launch('-c', SYNTHETIC)
+        self.assertTrue(self.call('open', input=True, kdeWindows=True)['ok'])
+        stack = self.workspace['stackingOrder']
+        original = stack[0]
+        self.workspace['cursorPos'] = dict(x=15, y=20)
+        for patch in [dict(desktops=[dict(id='2')]), dict(activities=['other']), dict(minimized=True), dict(hidden=True),
+                      dict(frameGeometry=dict(x=5, y=10, width=80, height=60)),
+                      dict(frameGeometry=dict(x=-10, y=30, width=60, height=20))]:
+            stack[0] = dict(original, **patch)
+            status = self.call('status', windows=True)['result']['kwin']
+            self.assertIsNone(status['cursor'])
+            self.assertEqual(status['windows'], [])
+        stack[0] = dict(original, desktops=[], activities=[], frameGeometry=dict(x=-150.2, y=30.2, width=40.8, height=32.3))
+        item, = self.call('status', windows=True)['result']['kwin']['windows']
+        self.assertEqual((item['x'], item['y'], item['width'], item['height']), (-150, 31, 40, 31))
+        self.workspace['screens'][0]['name'] = 'Replacement'
+        self.assertEqual(self.call('status', windows=True)['result'], dict(active=True, kwin=None))
+        self.assertFalse(self.call('type', target=item, text='stale')['ok'])
+        self.assertTrue(self.call('status')['result']['active'])
+
+    def test_kwin_never_guesses_a_screen_without_a_monitor_origin(self):
+        self.kwin_service()
+        del self.info['position']
+        self.launch('-c', SYNTHETIC)
+        self.assertTrue(self.call('open', input=False, kdeWindows=True)['ok'])
+        self.assertEqual(self.call('status', windows=True)['result'], dict(active=True, kwin=None))
+        self.assertTrue(self.call('status')['result']['active'])
+
+    def test_kwin_is_never_loaded_without_opt_in(self):
+        self.kwin_service()
+        self.launch('-c', SYNTHETIC)
+        self.assertTrue(self.call('open', input=True)['ok'])
+        self.assertEqual(self.call('status', windows=True)['result'], dict(active=True))
+        self.assertFalse(self.call('type', target={}, text='x')['ok'])
+        self.assertFalse(self.scripts)
+        self.assertFalse(any(method.startswith('Notify') for _, method, _ in self.methods))
+
+    def test_kwin_pins_screen_at_consent_before_any_observation(self):
+        self.kwin_service()
+        del self.info['position']
+        self.workspace['screens'].pop()
+        self.launch('-c', SYNTHETIC)
+        grant = self.call('open', input=False, kdeWindows=True)['result']
+        self.assertEqual(grant.get('position'), [-160, 20])
+        self.workspace['screens'][0]['name'] = 'Another'
+        self.assertEqual(self.call('status', windows=True)['result'], dict(active=True, kwin=None))
+
+    def test_kwin_plasma_fractional_stream_crops_using_both_logical_axes(self):
+        self.kwin_service()
+        self.info.update(position=V('(ii)', (0, 0)), size=V('(ii)', (1600, 1067)))
+        self.workspace['screens'] = [dict(name='Panel', geometry=dict(x=0, y=0, width=1600, height=1067), desktop=dict(id='1'))]
+        region = dict(x=200, y=120, width=640, height=507)
+        self.workspace['stackingOrder'][0]['frameGeometry'] = region
+        self.launch('-c', SYNTHETIC, env={'DSH_TEST_FRACTIONAL_STREAM': '1'})
+        self.assertTrue(self.call('open', input=True, kdeWindows=True)['ok'])
+        item, = self.call('status', windows=True)['result']['kwin']['windows']
+        with tempfile.TemporaryDirectory() as directory:
+            frame = Path(directory, 'synthetic.png')
+            self.assertTrue(self.call('capture', target=item, path=str(frame), region=region, maxBytes=1000000)['ok'])
+            # Inward rounding gives [270, 1134) x [162, 846) on this stream.
+            self.assertEqual(frame.read_bytes()[16:24], bytes.fromhex('00000360000002ac'))
+        self.assertTrue(self.call('pointer', target=item, kind='move', x=520, y=373.5)['ok'])
+        self.assertEqual(self.methods[-1], (RD, 'NotifyPointerMotionAbsolute', (self.session, {}, 17, 520.0, 373.5)))
+
+    def test_kwin_revocation_disables_focus_and_window_requests(self):
+        self.kwin_service()
+        self.launch('-c', SYNTHETIC)
+        self.assertTrue(self.call('open', input=True, kdeWindows=True)['ok'])
+        item, = self.call('status', windows=True)['result']['kwin']['windows']
+        count = len(self.scripts)
+        self.connection.emit_signal(None, self.session, SESSION, 'Closed', V('(a{sv})', ({},)))
+        self.connection.flush_sync(None)
+        for _ in range(20):
+            if not self.call('status')['result']['active']:
+                break
+            time.sleep(.01)
+        self.assertEqual(self.call('status', windows=True)['result'], dict(active=False))
+        self.assertFalse(self.call('focus', target=item)['ok'])
+        self.assertFalse(self.call('key', target=item, key='Return')['ok'])
+        self.assertEqual(count, len(self.scripts))
+
+    def test_kwin_missing_logical_size_keeps_only_monitor(self):
+        self.kwin_service()
+        del self.info['size']
+        self.launch('-c', SYNTHETIC)
+        self.assertTrue(self.call('open', input=False, kdeWindows=True)['ok'])
+        self.assertEqual(self.call('status', windows=True)['result'], dict(active=True))
+        self.assertFalse(self.scripts)
+
+    def test_kwin_unsupported_script_keeps_monitor_and_cleans_up(self):
+        self.kwin_service()
+        self.workspace['stackingOrder'] = None
+        self.launch('-c', SYNTHETIC)
+        self.assertTrue(self.call('open', input=False, kdeWindows=True)['ok'])
+        self.assertEqual(self.call('status', windows=True)['result'], dict(active=True, kwin=None))
+        self.assertTrue(self.scripts)
+        self.assertEqual(self.unloaded, [name for path, name in self.scripts])
+        self.assertFalse(any(path.exists() for path, _ in self.scripts))
+
     def test_multiple_streams_fail_before_opening_pipewire(self):
         self.streams.append((18, self.info))
         self.launch('-c', SYNTHETIC)
@@ -225,6 +437,18 @@ class PortalTests(unittest.TestCase):
             self.connection.flush_sync(None)
             self.assertEqual(self.call('status'), dict(ok=True, result=dict(active=False)))
             self.assertFalse(self.call('capture', path=str(path) + '2', maxBytes=1000000)['ok'])
+
+    def test_synthetic_stream_crops_in_logical_monitor_units(self):
+        self.launch('-c', SYNTHETIC)
+        self.assertTrue(self.call('open', input=False)['ok'])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, 'crop.png')
+            capture = dict(path=str(path), maxBytes=1000000)
+            region = dict(x=5, y=10, width=40, height=30)
+            self.assertFalse(self.call('capture', **capture, region=dict(region, x=150))['ok'])
+            self.assertFalse(path.exists())
+            self.assertTrue(self.call('capture', **capture, region=region)['ok'])
+            self.assertEqual(path.read_bytes()[16:24], bytes.fromhex('000000500000003c'))
 
     def test_remote_pointer_uses_granted_devices_and_logical_bounds(self):
         self.launch('-c', SYNTHETIC)

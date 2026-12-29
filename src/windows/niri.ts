@@ -2,7 +2,7 @@
 import { z } from 'zod'
 import type { Commands } from '../commands.ts'
 import type { Config } from '../config.ts'
-import type { Helper } from '../helper.ts'
+import { countTransport, type Helper } from '../helper.ts'
 import { Output, Window, Workspace, type DesktopState } from '../state.ts'
 import { helperAction, type WindowLayer, type WindowRequest } from '../windows.ts'
 import { IpcUnavailable, NiriIpc, type InventoryQuery } from './niri-ipc.ts'
@@ -19,11 +19,11 @@ export class NiriWindows implements WindowLayer {
   stateTransport: 'ipc' | 'cli' = 'cli'
   constructor(private readonly commands: Commands, private readonly config: Config, private readonly helper: Helper, socketPath?: string, eventsEnabled = false) {
     if (socketPath && config.niriIpc !== false && config.niriCommand === 'niri') this.ipc = new NiriIpc(socketPath, config.maxOutputBytes)
-    if (socketPath && this.ipc && eventsEnabled) this.events = new NiriEvents(socketPath, config.maxOutputBytes)
+    if (socketPath && this.ipc && eventsEnabled) this.events = new NiriEvents(socketPath, config.maxOutputBytes, config.commandTimeoutMs)
   }
 
-  watchChanges(notify: () => void): () => void {
-    return this.events?.subscribe(notify) ?? (() => {})
+  watchChanges(notify: () => void, windowId?: number): () => void {
+    return this.events?.subscribe(notify, windowId) ?? (() => {})
   }
 
   async state(signal: AbortSignal): Promise<DesktopState> {
@@ -35,7 +35,10 @@ export class NiriWindows implements WindowLayer {
       const budget = AbortSignal.any([signal, this.lifetime.signal, timeout])
       try {
         await ipc.connect(budget)
-        const state = await this.inventory(name => ipc.query(name, budget))
+        const state = await this.inventory(name => {
+          countTransport('ipcRequests')
+          return ipc.query(name, budget)
+        })
         budget.throwIfAborted()
         this.retryAt = this.retryDelay = 0
         this.stateTransport = 'ipc'
@@ -46,6 +49,7 @@ export class NiriWindows implements WindowLayer {
         this.lifetime.signal.throwIfAborted()
         const timedOut = timeout.aborted && error === timeout.reason
         if (!(error instanceof IpcUnavailable) && !timedOut) throw error
+        countTransport('fallbackCount')
         // Try the next read immediately on a single drop. Only a full inventory resets the delay.
         this.retryAt = performance.now() + this.retryDelay
         this.retryDelay = Math.min(30_000, this.retryDelay * 2 || 250)

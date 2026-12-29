@@ -18,7 +18,6 @@ import { ScreencopyWorker } from './desktops/screencopy.ts'
 import { PortalConnection, PortalDesktop } from './desktops/portal.ts'
 import { X11Desktop } from './desktops/x11.ts'
 import { GenericWindows } from './windows/generic.ts'
-import { KWinWindows } from './windows/kwin.ts'
 import type { Desktop } from './desktop.ts'
 import { HyprlandWindows } from './windows/hyprland.ts'
 import { NiriWindows } from './windows/niri.ts'
@@ -106,10 +105,7 @@ function windowLayer(compositor: Exclude<Compositor, 'portal'>, commands: LocalC
 async function createDesktop(kind: 'wayland' | 'x11', compositor: Compositor, config: Config, commands: LocalCommands, signal: AbortSignal, socketPath?: string): Promise<Desktop> {
   const system = config.pythonCommand === 'auto' ? 'python3' : config.pythonCommand
   if (kind === 'x11') return new X11Desktop(commands, config, makeHelper(commands, system))
-  // KDE Plasma's portal exposes monitors only; KWin's D-Bus adds real window inventory.
-  const kde = /(?:^|:)(?:kde|plasma)(?::|$)/i.test(process.env.XDG_CURRENT_DESKTOP ?? '')
-  const kwin = kde && config.kdeWindows !== false ? new KWinWindows(commands, system) : undefined
-  const portal = () => new PortalDesktop(config, () => new PortalConnection(commands, system, config.maxOutputBytes), makeHelper(commands, system), kwin)
+  const portal = () => new PortalDesktop(config, () => new PortalConnection(commands, system, config.maxOutputBytes), makeHelper(commands, system))
   if (compositor === 'portal') return portal()
   let python
   try {

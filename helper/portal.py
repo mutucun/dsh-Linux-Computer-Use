@@ -83,12 +83,29 @@ def pipewire_source(fd, node, serial):
     return source
 
 
-def write_png(sample, path, limit):
+def crop_filter(sample, region, logical):
+    if not isinstance(region, dict) or set(region) != {'x', 'y', 'width', 'height'} or any(type(v) is not int for v in region.values()):
+        raise ValueError('Invalid portal crop')
+    x, y, w, h = (region[k] for k in ('x', 'y', 'width', 'height'))
+    lw, lh = logical
+    if min(x, y) < 0 or min(w, h, lw, lh) < 1 or x + w > lw or y + h > lh:
+        raise ValueError('Portal crop exceeds the selected monitor')
+    caps = sample.get_caps().get_structure(0)
+    pw, ph = caps.get_value('width'), caps.get_value('height')
+    # Round the edges inward so no outside pixel is returned at fractional scale.
+    left, top = (x*pw + lw-1)//lw, (y*ph + lh-1)//lh
+    right, bottom = pw - (x+w)*pw//lw, ph - (y+h)*ph//lh
+    if left+right >= pw or top+bottom >= ph:
+        raise ValueError('Portal crop is smaller than one stream pixel')
+    return f'video/x-raw,format=RGB ! videocrop left={left} right={right} top={top} bottom={bottom} ! '
+
+
+def write_png(sample, path, limit, crop=''):
     from gi.repository import Gst
     if not isinstance(path, str) or not os.path.isabs(path) or type(limit) is not int or limit <= 0:
         raise ValueError('Expected an absolute capture path and positive maxBytes')
     # Encode only the requested frame, not a full-rate stream of PNG files.
-    encoder = Gst.parse_launch('appsrc name=input ! videoconvert ! pngenc compression-level=1 '
+    encoder = Gst.parse_launch('appsrc name=input ! videoconvert ! ' + crop + 'pngenc compression-level=1 '
                                '! appsink name=output sync=false')
     try:
         encoder.set_state(Gst.State.PLAYING)
@@ -117,6 +134,7 @@ class Portal:
         self.stream_error = None
         self.revoked = False
         self.kwin_legacy = None
+        self.kwin = None
 
     def connect(self):
         if GI_ERROR:
@@ -243,6 +261,7 @@ class Portal:
             self.bus.close_sync(None)
 
     def close(self):
+        self.kwin = None
         session, self.session = self.session, None
         if self.pipeline:
             from gi.repository import Gst
@@ -290,7 +309,7 @@ class Portal:
             self.check_disconnect(10)
         raise TimeoutError('No frames received from PipeWire')
 
-    def open(self, enable_input):
+    def open(self, enable_input, kde_windows=False):
         if type(enable_input) is not bool or self.session:
             raise ValueError('Expected boolean input and no existing portal session')
         gi.require_version('Gst', '1.0')
@@ -329,7 +348,19 @@ class Portal:
             granted = result.get('devices', 0) & devices
             self.pointer = bool(size and granted & POINTER)
             self.keyboard = bool(granted & KEYBOARD)
-            return dict(width=self.width, height=self.height, pointer=self.pointer, keyboard=self.keyboard)
+            grant = dict(width=self.width, height=self.height, pointer=self.pointer, keyboard=self.keyboard)
+            if kde_windows is True and size:
+                position = info.get('position')
+                if position is None or (isinstance(position, tuple) and len(position) == 2 and
+                                        all(type(v) is int for v in position)):
+                    from kwin import KWin
+                    self.kwin = KWin(self, position)
+                    bound = self.kwin.bind()
+                    self.check_disconnect()
+                    self.check()
+                    if bound is not None:
+                        grant['position'] = bound
+            return grant
         except BaseException:
             self.close()
             raise
@@ -430,16 +461,28 @@ class Portal:
         if operation == 'probe':
             return self.probe()
         if operation == 'open':
-            return self.open(request['input'])
+            return self.open(request['input'], request.get('kdeWindows'))
         if operation == 'close':
             self.close()
             return dict(closed=True)
         if operation == 'status':
+            if self.active() and self.kwin and request.get('windows') is True:
+                report = self.kwin.inventory()
+                if self.active():
+                    return dict(active=True, kwin=report)
             return dict(active=self.active())
         if not self.active():
             raise RuntimeError('No active portal session')
+        if 'target' in request or operation == 'focus':
+            if not self.kwin:
+                raise PermissionError('No KWin window access')
+            self.kwin.guard(request)
+            if operation == 'focus':
+                return dict(dispatched=True)
         if operation == 'capture':
-            write_png(self.sink.get_property('last-sample'), request['path'], request['maxBytes'])
+            sample = self.sink.get_property('last-sample')
+            crop = crop_filter(sample, request['region'], (self.width, self.height)) if 'region' in request else ''
+            write_png(sample, request['path'], request['maxBytes'], crop)
             self.check()
             return dict(captured=True)
         if operation in ('pointer', 'key', 'type'):

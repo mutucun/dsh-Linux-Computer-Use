@@ -2,7 +2,7 @@
 import { dirname, join } from 'node:path'
 import type { LocalCommands } from './commands.ts'
 import type { Config } from './config.ts'
-import { helperPath, makeHelper, type DisposableHelper } from './helper.ts'
+import { countTransport, helperPath, makeHelper, type DisposableHelper } from './helper.ts'
 
 const script = join(dirname(helperPath), 'input_worker.py')
 
@@ -14,7 +14,7 @@ export class InputWorker {
   private readyPromise?: Promise<void>
   private resolveReady?: () => void
   private rejectReady?: (error: unknown) => void
-  private pending?: { id: number; ack: 'matched' | 'dispatched'; resolve: (value: unknown) => void; reject: (error: unknown) => void }
+  private pending?: { id: number; ack: 'matched' | 'dispatched' | 'prepared'; resolve: (value: unknown) => void; reject: (error: unknown) => void }
   private sequence = 0
   private buffer = ''
   private disposed = false
@@ -30,6 +30,7 @@ export class InputWorker {
     if (this.readyPromise) return this.readyPromise
     this.sequence = 0
     this.buffer = ''
+    countTransport('inputWorkerStarts')
     const child = this.child = this.commands.pipe([this.python, '-u', script])
     const ready = new Promise<void>((resolve, reject) => {
       this.resolveReady = resolve
@@ -83,7 +84,8 @@ export class InputWorker {
         pending.reject(error)
         return this.fail(error)
       }
-      if (reply?.id !== pending.id || reply[pending.ack] !== true || Object.keys(reply).length !== 2) {
+      if (reply?.id !== pending.id || Object.keys(reply).length !== 2 ||
+          (pending.ack === 'prepared' ? typeof reply.prepared !== 'boolean' : reply[pending.ack] !== true)) {
         return this.fail(new Error('Mismatched Wayland input worker reply'))
       }
       delete this.pending
@@ -149,7 +151,8 @@ export class InputWorker {
 
   private async send(request: object, signal: AbortSignal) {
     signal.throwIfAborted()
-    if ('operation' in request && request.operation === 'pointer' && this.config.readOnly.get()) throw new Error('Desktop is read-only')
+    const operation = 'operation' in request ? request.operation : undefined
+    if (operation !== 'check' && this.config.readOnly.get()) throw new Error('Desktop is read-only')
     const id = ++this.sequence
     return await new Promise<unknown>((resolve, reject) => {
       const abort = () => this.fail(signal.reason instanceof Error ? signal.reason : new Error('Wayland input cancelled'))
@@ -159,7 +162,7 @@ export class InputWorker {
       }
       const pending = {
         id,
-        ack: 'operation' in request && request.operation === 'check' ? 'matched' as const : 'dispatched' as const,
+        ack: operation === 'check' ? 'matched' as const : operation === 'prepare_keyboard' ? 'prepared' as const : 'dispatched' as const,
         resolve: (value: unknown) => { done(); resolve(value) },
         reject: (error: unknown) => { done(); reject(error) },
       }
@@ -190,11 +193,14 @@ export function makeInputHelper(commands: LocalCommands, python: string, config:
   const worker = new InputWorker(commands, python, config)
   const helper = (async (request: object, signal: AbortSignal) => {
     const operation = (request as { operation?: unknown }).operation
-    if (operation !== 'check' && operation !== 'pointer') return base(request, signal)
+    if (operation !== 'check' && operation !== 'pointer' && operation !== 'prepare_keyboard' && operation !== 'keyboard') return base(request, signal)
     try { return await worker.call(request, signal) }
     catch (error) {
       if (!(error instanceof InputWorkerUnavailable) || signal.aborted) throw error
+      if (operation === 'keyboard') throw error
+      if (operation === 'prepare_keyboard') return { prepared: false }
       if (operation === 'pointer' && config.readOnly.get()) throw new Error('Desktop is read-only')
+      countTransport('fallbackCount')
       return base(request, signal)
     }
   }) as DisposableHelper

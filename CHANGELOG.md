@@ -1,12 +1,42 @@
 # 变更日志
 
-## 未发布
-
-- KDE Plasma Wayland（portal）新增 KWin 窗口后端：通过 KWin D-Bus 读取真实窗口清单、焦点、几何与光标位置；支持按窗口裁剪截图和 `focus`，可用 `kdeWindows: false` 关闭。
-- `snapshotTtlMs` 默认值从 30 秒提高到 5 分钟；新增 `liveSessionIdleMs`（默认 3 分钟）控制实时会话空闲回收。
-- 官方 CUA：portal 模式下 `listApps`/`listWindows` 能看到真实应用窗口；截图按实际 PNG 像素上报尺寸，并修复 portal/输出目标截图与坐标边界。
-
 按版本倒序。每版都经过 `pnpm typecheck`、`pnpm lint`、`pnpm test`、`pnpm test:helper`。
+
+## 0.18.0
+
+- 在 KDE Plasma Wayland 增加可选的 `kdeWindows: true`（默认 `false`）：用户在 portal 对话框选定显示器并授权后，才通过 KWin D-Bus 查询当前桌面、完整位于所选显示器的窗口、焦点和光标；支持窗口级截图、焦点切换和受限输入。
+- KWin 窗口只属于当前门户授权 Agent；默认不枚举窗口，不启动时探测，不缓存窗口状态用于输入授权。快照与实时帧绑定门户会话、显示器/桌面/活动、几何、焦点和遮挡状态，撤销、重新选屏、遮挡或歧义时拒绝旧操作并保留整屏行为。
+- 复用现有 GStreamer 区域裁剪与逻辑坐标换算；CUA 截图使用实际 PNG 像素尺寸，KWin 窗口模式下拒绝未绑定窗口的全局 AT-SPI `sendKeyEvent`/`toggleMouse`。保留既有 niri/Sway/Hyprland/generic/X11/Portal 路径。
+- KDE/KWin 原始设计来自 [zhdzh-good 的 PR #5](https://github.com/mutucun/dsh-Linux-Computer-Use/pull/5)（原提交 `e7c429d`），保留原作者署名；本版适配 0.17.0 架构并补充自动化测试与手动验收说明。
+
+## 0.17.0
+
+- 新增可选 `waylandKeyboard: persistent`：在支持的 Wayland 会话中复用私有输入助手的虚拟键盘处理短可打印 ASCII 文本、按键和快捷键；默认仍为 `wtype`。非 ASCII、长文本、自定义 `wtypeCommand` 和不支持的按键在派发前回退，已派发的按键失败后不会重放。`includeStats` 增加 `keyboardDispatches` 和 `wtypeStarts`。
+- 原生 screencopy 的共享内存映射只有在收到 `wl_buffer.release` 后才会复用，最多保留两块映射且合计不超过 128 MiB；失败、布局变化、超时和关闭会释放资源。
+- 隔离验收流程增加显式 `--keyboard-check`；无界面回放扩展到 9 项，新增键盘输入、清空和计数检查。
+
+## 0.16.0
+
+- 增加窗口、AT-SPI 控件、画面变化和稳定等待，支持取消、时限和批次结果验证。
+- 新增逻辑坐标 `region` 与存储图片坐标 `changedRegions`。按会话选用原生分块摘要，其他路径保守返回整幅变化范围。
+
+## 0.15.0
+
+- CUA 原生输入复用逐帧校验，显式截图仍返回完整图像。
+- 前台强制复制后可在编码前比较原始摘要。输入完成后相同画面可复用当前会话的附件，帧号和一次性快照照常更新。
+- 动作和读帧均支持 `includeStats`，增加整批耗时、排队、派发、刷新时间和批次状态。
+
+## 0.14.1
+
+- CUA 窗口列表和状态查询共同核对工作区与输出。未指定窗口时优先选唯一可见的焦点窗口，歧义时要求指定窗口 ID。
+- 排队期间取消或超时会立即释放名额。运行中的操作在清理完成后才交给下一项。
+
+## 0.14.0
+
+- niri 按窗口过滤刷新提示，合并连续事件，为事件流握手设置超时。前台读取和输入仍会复查待更新的画面。
+- Wayland 实时采集按会话复用附件。等待画面变化超时不再立刻重采，也不会延长旧快照的有效期。连续三次超时后在下一轮主动复制。
+- 原生批量输入的中间帧等待采集成功并校验窗口，省去 PNG 编码。普通截图、最终观测和兼容路径仍返回完整图像。
+- `includeStats` 增加各阶段耗时、缓冲区复用、跳过编码、空闲等待、事件唤醒、助手启动、请求与回退计数。
 
 ## 0.13.1
 

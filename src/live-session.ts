@@ -4,7 +4,9 @@ import { z } from 'zod'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { DesktopBackend, LiveCapture, SnapshotId } from './backend.ts'
 import { FrameStream } from './frame-stream.ts'
+import { liveOperations, TransportCounts } from './helper.ts'
 import { checkInput, Input } from './input.ts'
+import type { Region } from './state.ts'
 
 export const LiveSessionId = z.string().uuid().brand<'LinuxLiveSessionId'>()
 export const LiveFrameId = z.string().uuid().brand<'LinuxLiveFrameId'>()
@@ -35,6 +37,8 @@ export interface LiveFrameResult {
     snapshotId: z.infer<typeof SnapshotId>
     windowId: number
     area: 'window' | 'output'
+    region?: Region
+    changedRegions?: Region[]
     output: string
     width: number
     height: number
@@ -57,7 +61,25 @@ export interface LiveSessionLimits {
   now?: () => number
 }
 
-export interface LiveSessionStats {
+export interface FrameTimings {
+  captureMs: number | null
+  encodeMs: number | null
+  attachmentMs: number
+  ipcMs: number
+}
+
+interface BatchTimings {
+  batchMs: number
+  batchQueueMs: number
+  batchDispatchMs: number
+  batchRefreshMs: number
+  batchSize: number
+  batchDispatched: number
+  batchStatus: 'completed' | 'failed'
+}
+
+export interface LiveSessionStats extends TransportCounts, FrameTimings, Partial<BatchTimings> {
+  eventWakeups: number
   frames: number
   intermediateFrames: number
   droppedFrames: number
@@ -78,6 +100,7 @@ type Session = {
   expiresAt: number
   idle?: NodeJS.Timeout
   unwatch?: () => void
+  batch?: BatchTimings
   actions: number
   intermediateFrames: number
   lastBatchFailure?: BatchProgress
@@ -109,7 +132,7 @@ export class LiveSessionManager {
     this.now = limits.now ?? (() => Date.now())
   }
 
-  async start(windowId: number, area: 'window' | 'output', owner: object | undefined, signal: AbortSignal) {
+  async start(windowId: number, area: 'window' | 'output', owner: object | undefined, signal: AbortSignal, region?: Region, trackChanges = false) {
     if (this.disposed) throw new Error('Live session manager unloaded')
     // Timers may be delayed by a busy event loop. Never count expired slots.
     for (const session of this.sessions.values()) if (session.expiresAt <= this.now()) this.stopSession(session)
@@ -124,7 +147,13 @@ export class LiveSessionManager {
     const adaptive = config.liveAdaptiveRefresh !== false && config.snapshotTtlMs >= base * 2
     let stable = 0
     let interval = base
-    const capture: LiveCapture = { attachmentSaves: 0, fresh: () => {
+    const adjust = (unchanged: boolean, hadFrame: boolean) => {
+      if (!adaptive) return
+      stable = unchanged ? stable + 1 : 0
+      interval = stable >= 3 ? Math.min(2_000, config.snapshotTtlMs / 2, base * (stable >= 6 ? 4 : 2))
+        : hadFrame && !unchanged ? Math.max(50, Math.round(base / 2)) : base
+    }
+    const capture: LiveCapture = { ...(region ? { region: { ...region } } : {}), trackChanges, counters: new TransportCounts(), attachmentSaves: 0, fresh: () => {
       const frame = stream.latest
       if (!frame || stream.missed) return false
       const age = this.now() - frame.data.capturedAt
@@ -134,12 +163,19 @@ export class LiveSessionManager {
       const last = capture.last
       const reusable = last?.valid() !== false
       const capturedAt = this.now()
-      capture.hint = previous && background && last?.valid() && last.rawDigest
-        ? { live: true, previous: last.rawDigest, damage: true }
-        : { live: true }
+      capture.hint = { live: true }
+      if (last?.rawDigest && (capture.afterInput || (previous && reusable))) {
+        if (background && !stream.missed) Object.assign(capture.hint, { previous: last.rawDigest, damage: true })
+        else capture.hint.compare = last.rawDigest
+      }
       let result
-      try { result = await this.backend.capture(windowId, owner, currentSignal, area, capture) }
+      try { result = await liveOperations.run(capture.counters, () => this.backend.capture(windowId, owner, currentSignal, area, capture)) }
       finally { delete capture.hint }
+      if (!result) {
+        if (!previous || !background) throw new Error('No live frame returned')
+        adjust(true, true)
+        return previous
+      }
       const { data, image } = result
       // Background observations may renew an unchanged view. Explicit refreshes
       // after input never reuse an action token, even if no pixels changed.
@@ -147,11 +183,7 @@ export class LiveSessionManager {
         && previous.image.attachmentId === image.attachmentId
         && previous.data.width === data.width && previous.data.height === data.height && previous.data.output === data.output
       const frameId = unchanged ? previous.data.frameId : LiveFrameId.parse(randomUUID())
-      if (adaptive) {
-        stable = unchanged ? stable + 1 : 0
-        interval = stable >= 3 ? Math.min(2_000, config.snapshotTtlMs / 2, base * (stable >= 6 ? 4 : 2))
-          : last && !unchanged ? Math.max(50, Math.round(base / 2)) : base
-      }
+      adjust(Boolean(unchanged), Boolean(last))
       return { image, data: { ...data, coordinates: 'stored-image-pixels', sessionId: id, frameId, capturedAt } }
     }, { intervalMs: () => interval, timeoutMs: config.commandTimeoutMs,
       queue: this.backend.queue, discard: () => { capture.last?.release(); delete capture.last; stable = 0; interval = base } })
@@ -164,7 +196,7 @@ export class LiveSessionManager {
       throw error
     }
     const session: Session = { id, owner, capture, stream, expiresAt: 0, actions: 0, intermediateFrames: 0, stopped: false }
-    session.unwatch = this.backend.watchChanges?.(() => stream.wake())
+    session.unwatch = this.backend.watchChanges?.(() => stream.wake(), area === 'window' ? windowId : undefined)
     this.sessions.set(id, session)
     this.renew(session)
     this.recordRate(this.starts, owner)
@@ -187,10 +219,28 @@ export class LiveSessionManager {
     return session.stream.latest!
   }
 
-  async action(id: string, frameId: string, actions: LiveAction[], owner: object | undefined, signal: AbortSignal) {
+  async action(id: string, frameId: string, actions: LiveAction[], owner: object | undefined, signal: AbortSignal, queueWaitMs = 0) {
     const session = this.get(id, owner)
     const latest = session.stream.latest
     if (!latest || latest.data.frameId !== frameId || session.capture.last?.valid() === false) throw new Error('Live frame expired; request a fresh frame before acting')
+    const start = performance.now()
+    const batch: BatchTimings = { batchMs: 0, batchQueueMs: queueWaitMs, batchDispatchMs: 0, batchRefreshMs: 0,
+      batchSize: actions.length, batchDispatched: 0, batchStatus: 'failed' }
+    try {
+      const result = await this.dispatchBatch(session, latest, actions, signal, batch)
+      batch.batchStatus = 'completed'
+      return result
+    } finally {
+      batch.batchMs = Math.round(performance.now() - start)
+      batch.batchDispatchMs = Math.round(batch.batchDispatchMs)
+      batch.batchRefreshMs = Math.round(batch.batchRefreshMs)
+      session.batch = batch
+    }
+  }
+
+  private async dispatchBatch(session: Session, latest: LiveFrameResult, actions: LiveAction[], signal: AbortSignal, batch: BatchTimings) {
+    const { owner } = session
+    const frameId = latest.data.frameId
     for (const [index, action] of actions.entries()) {
       try { checkInput(action, latest.data, this.backend.configForLive.maxTextLength) }
       catch (error) {
@@ -207,30 +257,44 @@ export class LiveSessionManager {
       await session.stream.pause()
       // Do the refresh inline while holding the desktop queue. A changed view
       // remains available for the next read, but cannot authorize this action.
-      if (!session.capture.fresh()) await session.stream.refresh(signal, session.stream.latest)
+      if (!session.capture.fresh()) {
+        const before = performance.now()
+        try { await session.stream.refresh(signal, session.stream.latest) }
+        finally { batch.batchRefreshMs += performance.now() - before }
+      }
       if ((session.stream.latest?.data.frameId ?? '') !== frameId) throw new Error('Live frame expired; request a fresh frame before acting')
       if (!session.capture.fresh()) throw new Error('Live frame expired during capture; request a fresh frame')
       const results: { kind: string; dispatched: boolean }[] = []
       this.recordRate(this.batches, owner)
       for (const [index, action] of actions.entries()) {
         let phase: BatchProgress['phase'] = 'dispatch'
+        let sincePhase = performance.now()
         try {
           signal.throwIfAborted()
-          const result = await this.backend.input(step?.snapshotId ?? session.stream.latest!.data.snapshotId, action, owner, signal)
+          const snapshotId = step?.snapshotId ?? session.stream.latest!.data.snapshotId
+          const result = await liveOperations.run(session.capture.counters, () => this.backend.input(snapshotId, action, owner, signal))
           step = undefined
           results.push({ kind: action.kind, dispatched: Boolean(result.dispatched) })
           session.actions++
+          batch.batchDispatched++
+          const now = performance.now()
+          batch.batchDispatchMs += now - sincePhase
+          sincePhase = now
           phase = 'refresh'
           if (index + 1 < actions.length && session.capture.last) {
             const since = this.now()
             const maxAge = this.backend.configForLive.liveMaxFrameAgeMs ?? 1_500
-            step = await this.backend.captureStep(latest.data.windowId, owner, signal, latest.data.area, session.capture, () => {
+            const fresh = () => {
               const age = this.now() - since
               return !session.stopped && age >= 0 && age < maxAge
-            })
+            }
+            step = await liveOperations.run(session.capture.counters, () =>
+              this.backend.captureStep(latest.data.windowId, owner, signal, latest.data.area, session.capture, fresh))
             session.intermediateFrames++
           } else {
-            await session.stream.refresh(signal)
+            session.capture.afterInput = true
+            try { await session.stream.refresh(signal) }
+            finally { delete session.capture.afterInput }
           }
         } catch (error) {
           // A partial dispatch must never become retryable through its old frame.
@@ -238,6 +302,10 @@ export class LiveSessionManager {
           const failure = new BatchError(session.lastBatchFailure, error)
           session.stream.invalidate(failure)
           throw failure
+        } finally {
+          const elapsed = performance.now() - sincePhase
+          if (phase === 'dispatch') batch.batchDispatchMs += elapsed
+          else batch.batchRefreshMs += elapsed
         }
       }
       delete session.lastBatchFailure
@@ -247,6 +315,22 @@ export class LiveSessionManager {
       this.renew(session)
       session.stream.resume()
     }
+  }
+
+  currentFrame(id: string, owner: object | undefined) {
+    const { stream, capture } = this.get(id, owner)
+    return capture.last?.valid() && capture.fresh() ? stream.latest : undefined
+  }
+
+  /** Owner-scoped comparison state. Raw digests are not tool output. */
+  observation(id: string, owner: object | undefined): {
+    signal: AbortSignal; actions: number; windowId: number; marker: string; counters: TransportCounts
+  } {
+    const { stream, capture, actions } = this.get(id, owner)
+    const last = capture.last
+    const latest = stream.latest
+    if (!last || !latest) throw stream.error ?? new Error('Observe a fresh frame before waiting')
+    return { signal: stream.signal, actions, windowId: latest.data.windowId, marker: `${last.fingerprint}/${last.digest}`, counters: capture.counters }
   }
 
   async stop(id: string, owner: object | undefined) {
@@ -260,10 +344,12 @@ export class LiveSessionManager {
     const session = this.get(id, owner)
     const { stream, actions, capture } = session
     return { frames: stream.captures + session.intermediateFrames, intermediateFrames: session.intermediateFrames, droppedFrames: stream.dropped, actions,
+      ...capture.counters, ...session.batch, eventWakeups: stream.eventWakeups,
+      ...(capture.timings ?? { captureMs: null, encodeMs: null, ipcMs: 0, attachmentMs: 0 }),
       ...(session.lastBatchFailure ? { lastBatchFailure: { ...session.lastBatchFailure } } : {}),
       frameAgeMs: stream.latest ? Math.max(0, this.now() - stream.latest.data.capturedAt) : null,
       lastCaptureMs: stream.lastCaptureMs, intervalMs: stream.intervalMs, attachmentSaves: capture.attachmentSaves,
-      ...(capture.transport ? { transport: capture.transport } : {}) }
+      ...(capture.transport ? { transport: { ...capture.transport } } : {}) }
   }
 
   async dispose() {

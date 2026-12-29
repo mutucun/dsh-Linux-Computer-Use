@@ -17,19 +17,179 @@ import { makeHelper } from '../src/helper.ts'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { HyprlandWindows, addressId, idAddress } from '../src/windows/hyprland.ts'
 import { transformName, windowOnOutput } from '../src/windows.ts'
-
-function pngHeader(width: number, height: number): Buffer {
-  const header = Buffer.alloc(24)
-  Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(header, 0)
-  header.writeUInt32BE(13, 8)
-  header.write('IHDR', 12, 'ascii')
-  header.writeUInt32BE(width, 16)
-  header.writeUInt32BE(height, 20)
-  return header
-}
-
+import { portalFixture } from './kwin-fixture.ts'
 
 const rect = (x: number, y: number, width = 800, height = 600) => ({ x, y, width, height })
+
+it.each([[false, 'KDE'], [true, 'GNOME'], [true, 'KDE-like'], [true, 'plasma:KDE']] as const)(
+  'probes KWin only for opted-in KDE after consent (%s, %s)', async (enabled, shell) => {
+    const { backend, state, requests, share, signal, owner } = portalFixture(enabled, shell)
+    try {
+      expect(Config({}).kdeWindows).toBe(false)
+      await backend.initialize(signal)
+      expect((await state()).windows).toHaveLength(1)
+      await expect(backend.capture(123, owner, signal)).rejects.toThrow()
+      expect(requests).toEqual([{ operation: 'probe' }])
+      await share()
+      const result = await backend.observe(signal, owner)
+      const selected = shell === 'plasma:KDE'
+      expect(requests.some(r => r.kdeWindows)).toBe(selected)
+      expect(requests.some(r => r.windows)).toBe(selected)
+      expect(result.windows).toHaveLength(selected ? 2 : 1)
+      if (selected) {
+        expect(result.windows[1]).toMatchObject({ app_id: 'org.test.Editor', is_focused: true, visible: true,
+          sessionId: result.windows[0]!.sessionId, layout: { tile_pos_in_workspace_view: [20, 30] } })
+        expect(result.capabilities).toMatchObject({ windowActions: ['focus'] })
+        expect(result.notices?.join(' ')).toContain('80,70')
+        expect((await state({})).windows).toHaveLength(1)
+      }
+    } finally { await backend.dispose() }
+  })
+
+it.each(['focus', 'move', 'cover', 'closed', 'revoke', 'owner', 'reopen', 'desktop', 'readOnly', 'no probe'])(
+  'refuses a previously focused KWin snapshot after %s without dispatch or automatic consent', async change => {
+    const { backend, owner, signal, state, share, requests, fixture, window, inventory } = portalFixture()
+    try {
+      await backend.initialize(signal)
+      await share()
+      const { id } = (await state()).windows[1]!
+      const { data } = await backend.capture(id, owner, signal)
+      if (change === 'focus') window.active = false
+      if (change === 'move') window.x++
+      if (change === 'cover') window.clear = false
+      if (change === 'closed') inventory.windows.length = 0
+      if (change === 'desktop') inventory.desktop = 'second'
+      if (change === 'revoke') fixture.active = false
+      if (change === 'readOnly') fixture.readOnly = true
+      if (change === 'no probe') fixture.inventory = null
+      if (change === 'owner' || change === 'reopen') await share({})
+      if (change === 'reopen') await share()
+      const calls = requests.length
+      await expect(backend.input(data.snapshotId, { kind: 'text', text: 'fixture' }, owner, signal)).rejects.toThrow()
+      await expect(backend.input(data.snapshotId, { kind: 'click', x: 2, y: 3, button: 'left', axis: 'vertical' }, owner, signal)).rejects.toThrow()
+      expect(requests.slice(calls).every(r => r.operation === 'status')).toBe(true)
+    } finally { await backend.dispose() }
+  })
+
+it('crops in monitor units and maps stored pixels once, including a negative monitor origin', async () => {
+  const { backend, owner, signal, state, share, requests, fixture, window } = portalFixture()
+  try {
+    await backend.initialize(signal)
+    await share()
+    const { id } = (await state()).windows[1]!
+    await expect(backend.capture(id, owner, signal, 'output')).rejects.toThrow()
+    await expect(backend.capture(id, {}, signal)).rejects.toThrow()
+    const region = { x: 40, y: 10, width: 100, height: 80 }
+    const { data } = await backend.capture(id, owner, signal, 'window', undefined, region)
+    expect(data).toMatchObject({ region, width: 200, height: 160 })
+    expect(requests.findLast(r => r.operation === 'capture')).toMatchObject({ region: { ...region, x: 60, y: 40 }, target: { uuid: window.uuid } })
+    await backend.input(data.snapshotId, { kind: 'click', x: 100, y: 80, button: 'left', axis: 'vertical' }, owner, signal)
+    expect(requests.at(-1)).toMatchObject({ operation: 'pointer', x: 110, y: 80, target: { uuid: window.uuid } })
+    fixture.onCapture = () => { window.active = false }
+    await expect(backend.capture(id, owner, signal)).rejects.toThrow()
+    const count = requests.length
+    await expect(backend.capture(id, owner, signal)).rejects.toThrow()
+    expect(requests.slice(count).some(r => r.operation === 'capture')).toBe(false)
+    expect(requests.filter(r => r.operation === 'open')).toHaveLength(1)
+  } finally { await backend.dispose() }
+})
+
+it('binds keyboard and live KWin frames to one grant, even across an owner change', async () => {
+  const { backend, owner, signal, state, share, requests, window } = portalFixture()
+  try {
+    await backend.initialize(signal)
+    await share()
+    const { id } = (await state()).windows[1]!
+    const { data } = await backend.live.start(id, 'window', owner, signal)
+    const sent = await backend.live.action(data.sessionId, data.frameId, [{ kind: 'text', text: 'ok' },
+      { kind: 'key', key: 'Return', modifiers: [] }], owner, signal)
+    expect(requests.filter(r => ['type', 'key'].includes(r.operation)).map(r => r.target.uuid)).toEqual([window.uuid, window.uuid])
+    await share({})
+    await expect(backend.live.action(data.sessionId, sent.frame.data.frameId, [{ kind: 'text', text: 'stale' }], owner, signal)).rejects.toThrow()
+    await expect(backend.live.frame(data.sessionId, owner, signal, true)).rejects.toThrow()
+    expect(requests.filter(r => r.operation === 'open')).toHaveLength(2)
+    expect(requests.filter(r => r.operation === 'type')).toHaveLength(1)
+  } finally { await backend.dispose() }
+})
+
+it.each(['activated', 'ignored', 'cancelled', 'read-only', 'other owner'])(
+  'confirms KWin focus from a fresh observation (%s)', async mode => {
+    const { backend, owner, signal, state, share, requests, window, fixture } = portalFixture()
+    const cancel = new AbortController()
+    fixture.readOnly = mode === 'read-only'
+    window.active = window.clear = false
+    try {
+      await backend.initialize(signal)
+      await share()
+      const { id } = (await state()).windows[1]!
+      fixture.onFocus = () => {
+        if (mode === 'activated') window.active = window.clear = true
+        if (mode === 'cancelled') cancel.abort()
+      }
+      const focus = backend.windowAction({ windowId: id, expectedAppId: window.appId, action: 'focus' }, cancel.signal,
+        mode === 'other owner' ? {} : owner)
+      if (mode === 'activated') expect((await focus).windows[1]?.is_focused).toBe(true)
+      else await expect(focus).rejects.toThrow()
+      expect(requests.filter(r => r.operation === 'focus')).toHaveLength(['other owner', 'read-only'].includes(mode) ? 0 : 1)
+    } finally { await backend.dispose() }
+  })
+
+it('never accepts a KWin inventory when the monitor could not be bound at consent', async () => {
+  const { backend, fixture, share, signal, state } = portalFixture()
+  fixture.bound = false
+  try {
+    await backend.initialize(signal)
+    await share()
+    expect((await state()).windows.map(w => w.id)).toEqual([0])
+  } finally { await backend.dispose() }
+})
+
+it('does not substitute global AT-SPI events for KWin input', async () => {
+  const { backend, config, signal } = portalFixture()
+  config.accessibility = true
+  try {
+    await backend.initialize(signal)
+    for (const operation of ['key_event', 'toggle_mouse']) {
+      await expect(backend.accessibilityOperation(undefined, { operation }, signal)).rejects.toThrow('KWin')
+    }
+  } finally { await backend.dispose() }
+})
+
+it.each(['wrong origin', 'duplicate', 'missing visibility', 'out of bounds', 'no result'])(
+  'keeps only the monitor after an ambiguous KWin reply (%s)', async mode => {
+    const { backend, signal, state, fixture, inventory, window, share, owner, requests } = portalFixture()
+    try {
+      await backend.initialize(signal)
+      await share()
+      const { id } = (await state()).windows[1]!
+      if (mode === 'wrong origin') inventory.output.x++
+      if (mode === 'duplicate') inventory.windows.push({ ...window, active: false })
+      if (mode === 'missing visibility') Reflect.deleteProperty(window, 'clear')
+      if (mode === 'out of bounds') window.width = 1500
+      if (mode === 'no result') fixture.inventory = null
+      const result = await state()
+      expect(result.windows.map(w => w.id)).toEqual([0])
+      expect(result.notices?.join(' ')).toContain('KWin unavailable')
+      await expect(backend.capture(id, owner, signal)).rejects.toThrow()
+      expect((await share()).data.windowId).toBe(0)
+      expect(requests.filter(r => r.operation === 'open')).toHaveLength(1)
+      expect(requests.filter(r => r.operation === 'capture')).toHaveLength(2)
+    } finally { await backend.dispose() }
+  })
+
+it('keeps the shared monitor and its grant private to the selecting Agent', async () => {
+  const { backend, share, signal, state, requests } = portalFixture(false)
+  try {
+    await backend.initialize(signal)
+    await share()
+    expect((await state()).outputs['Shared monitor']?.logical?.width).toBe(1280)
+    const calls = requests.length
+    const other = await state({})
+    expect(other.windows[0]?.sessionId).toBe('pending')
+    expect(other.outputs).toEqual({})
+    expect(requests).toHaveLength(calls)
+  } finally { await backend.dispose() }
+})
 
 /** Answers recorded fixtures by argv and records what the layer asked for. */
 class Fixture implements Commands {
@@ -272,7 +432,7 @@ it('counts niri command launches across fallback and persistent transports with 
           if (!item) throw new Error('unexpected inventory query')
           return JSON.stringify(item[1])
         }
-        if (args[0] === 'grim') await writeFile(args.at(-1)!, pngHeader(100, 100))
+        if (args[0] === 'grim') await writeFile(args.at(-1)!, 'fixture')
         else if (args[0] !== 'wtype') throw new Error('unexpected command')
         return ''
       } }
@@ -280,7 +440,7 @@ it('counts niri command launches across fallback and persistent transports with 
       const windows = new NiriWindows(commands, config, helper, path)
       const desktop = new WaylandDesktop(commands, config, helper, windows, () => {
         launches++
-        return { capture: async () => ({ png: pngHeader(100, 100) }), close: async () => {} }
+        return { capture: async () => ({ png: Buffer.from('fixture') }), close: async () => {} }
       })
       const store = { saveImage: async () => ({ attachmentId: 'fixture', width: 640, height: 480 }) } as unknown as AttachmentStore
       const backend = new DesktopBackend(commands, config, store, desktop)
@@ -311,6 +471,9 @@ it('counts niri command launches across fallback and persistent transports with 
         check(38, 5)
         expect(backend.live.stats(data.sessionId, owner).transport).toEqual(native
           ? { inventory: 'ipc', capture: 'screencopy' } : { inventory: 'cli', capture: 'grim' })
+        expect(backend.live.stats(data.sessionId, owner)).toMatchObject({
+          ipcRequests: native ? 33 : 0, screencopyRequests: native ? 4 : 0, fallbackCount: 0,
+        })
       } finally { channel.close(); await channel.waitForClose(); await backend.dispose() }
     }
     expect(connections.size).toBe(1)

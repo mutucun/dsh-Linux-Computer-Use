@@ -60,6 +60,27 @@ class InputWorkerTests(unittest.TestCase):
         self.assertEqual(self.check.call_count, 3)
         self.connect.assert_not_called()
 
+    def test_keyboard_dispatch_requires_the_immediately_preceding_preparation_and_owner(self):
+        prepare = dict(operation='prepare_keyboard', kind='key', key='Return', modifiers=[], settleMs=150)
+        send = dict(operation='keyboard', preparedId=1)
+        for scenario in ('ready', 'owner', 'stale', 'skipped', 'failed'):
+            with self.subTest(scenario=scenario), patch.object(worker, 'prepare_keyboard') as init:
+                self.check.side_effect = None
+                dispatch = Mock()
+                init.return_value = dispatch
+                if scenario == 'owner':
+                    self.check.side_effect = [self.owner, (1, 2, 3)]
+                if scenario == 'failed':
+                    dispatch.side_effect = RuntimeError('uncertain')
+                if scenario == 'skipped':
+                    init.return_value = None
+                replies = exchange(prepare, dict(send, preparedId=10) if scenario == 'stale' else send, send)
+                self.assertEqual(replies[1], {'id': 1, 'prepared': scenario != 'skipped'})
+                if scenario == 'ready':
+                    self.assertEqual(replies[2], {'id': 2, 'dispatched': True})
+                self.assertEqual(replies[-1], {'error': 'identity' if scenario == 'owner' else 'failed'})
+                self.assertEqual(dispatch.call_count, int(scenario in ('ready', 'failed')))
+
     def test_probe_advertises_the_worker_without_requiring_input_permissions(self):
         with patch.object(worker.desktop, 'wayland_session', return_value=({}, {}, None)):
             self.assertEqual(worker.desktop.main({'operation': 'probe', 'accessibility': False}),

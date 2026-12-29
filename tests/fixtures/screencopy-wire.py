@@ -22,7 +22,7 @@ def string(name):
     return struct.pack('I', len(data)) + data.ljust((len(data)+3) & ~3, b'\0')
 
 
-def serve_peer(listener, output, size, transform, alternate_flags=True):
+def serve_peer(listener, output, size, transform, alternate_flags=True, late_release=False):
     # same_compositor first opens a credential-only connection.
     with listener.accept()[0] as probe:
         probe.settimeout(3)
@@ -37,6 +37,8 @@ def serve_peer(listener, output, size, transform, alternate_flags=True):
         globals_ = [('wl_output', 4), ('wl_shm', 1), ('zwlr_screencopy_manager_v1', 3)]
         objects = {1: 'display'}
         areas = []
+        pending_release = None
+        allocations = 0
         while True:
             header, ancillary, _, _ = conn.recvmsg(8, socket.CMSG_SPACE(4), socket.MSG_WAITALL)
             if not header:
@@ -50,6 +52,10 @@ def serve_peer(listener, output, size, transform, alternate_flags=True):
                 for n, (name, version) in enumerate(globals_, 1):
                     send(args[0], 0, n, string(name), version)
             elif kind == 'display' and opcode == 0:
+                if pending_release is not None:
+                    assert objects[pending_release] == 'buffer'
+                    send(pending_release, 0)
+                    pending_release = None
                 send(args[0], 0, 1)
                 send(1, 1, args[0])
             elif kind == 'registry':
@@ -68,6 +74,9 @@ def serve_peer(listener, output, size, transform, alternate_flags=True):
                 w, h = args[-2:] if opcode == 1 else size
                 send(frame, 0, 1, w, h, w*4)
             elif kind == 'wl_shm':
+                allocations += 1
+                if late_release:
+                    assert allocations == 1
                 assert len(ancillary) == 1 and ancillary[0][1] == socket.SCM_RIGHTS
                 fd, = struct.unpack('i', ancillary[0][2])
                 try:
@@ -82,6 +91,8 @@ def serve_peer(listener, output, size, transform, alternate_flags=True):
                 assert objects[args[0]] == 'buffer'
                 send(obj, 1, (len(areas) - 1) % 2 if alternate_flags else 0)
                 send(obj, 2, 0, 1, 0)
+                if late_release and len(areas) == 1:
+                    pending_release = args[0]
             elif (kind, opcode) in [('pool', 1), ('buffer', 0), ('frame', 1)]:
                 del objects[obj]
                 if len(areas) < 2:
@@ -157,7 +168,36 @@ def check_live(output, size, transform, region):
         print(f'OK: {output} live digest and unchanged reply on one synthetic connection')
 
 
+def check_guard(late_release=False):
+    """Guard and image must share the channel without leaving stray PNG bytes."""
+    with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(Path(root) / 'mock-socket'))
+        listener.listen(8)
+        listener.settimeout(5)
+        env = dict(XDG_RUNTIME_DIR=root, WAYLAND_DISPLAY='mock-socket', LANG='C.UTF-8', PATH=os.environ['PATH'])
+        req = dict(output='virtual', area='window', x=2, y=3, width=16, height=8,
+                   outputWidth=80, outputHeight=60, scale=1, live=True, maxBytes=65536)
+        data = b''.join(json.dumps(row).encode() + b'\n' for row in [dict(req, guard=True), req])
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            peer = pool.submit(serve_peer, listener, 'virtual', (80, 60), 0, False, late_release)
+            result = subprocess.run([sys.executable, '-B', '-u', str(WORKER)], input=data, env=env, capture_output=True, timeout=12)
+            assert peer.result() == [(2, 3, 16, 8)] * 2
+        assert result.returncode == 0, result.stderr[-250:]
+        responses = io.BytesIO(result.stdout)
+        guard = json.loads(responses.readline())
+        assert guard.get('guard') is True and guard['encodeMs'] == 0 and 'bytes' not in guard, guard
+        assert (guard['width'], guard['height']) == (16, 8)
+        image = json.loads(responses.readline())
+        if late_release:
+            assert image.get('bufferReused') is True
+        png = responses.read()
+        assert len(png) == image['bytes'] and png.startswith(b'\x89PNG\r\n\x1a\n')
+        print('OK: guard and final image, two completed copies and one PNG, late release', late_release)
+
+
 if __name__ == '__main__':
     check('virtual', (80, 60), 0, (2, 3, 16, 8))
     check('winit', (1920, 1053), 6, (19, 16, 934, 1019))
     check_live('virtual', (80, 60), 0, (2, 3, 16, 8))
+    check_guard()
+    check_guard(True)

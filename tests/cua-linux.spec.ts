@@ -5,20 +5,10 @@ import { createCuaApi } from '@deepseek-ai/dsh-cua/api'
 import { createLinuxCuaChannel } from '../src/cua-linux.ts'
 import { DesktopQueue } from '../src/commands.ts'
 import { DesktopBackend } from '../src/backend.ts'
+import { portalFixture } from './kwin-fixture.ts'
 import type { Desktop } from '../src/desktop.ts'
 import type { Config } from '../src/config.ts'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
-
-
-function pngHeader(width: number, height: number): Buffer {
-  const header = Buffer.alloc(24)
-  Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(header, 0)
-  header.writeUInt32BE(13, 8)
-  header.write('IHDR', 12, 'ascii')
-  header.writeUInt32BE(width, 16)
-  header.writeUInt32BE(height, 20)
-  return header
-}
 
 function fakeBackend() {
   const window = { id: 7, title: 'Editor', app_id: 'org.test.Editor', pid: 42, workspace_id: 1,
@@ -30,7 +20,7 @@ function fakeBackend() {
   const backend = {
     queue: new DesktopQueue(8, 5_000),
     state: async () => state,
-    nativeCapture: async () => ({ data: pngHeader(640, 480), frame: { window, output: 'DP-1', outputX: 0, outputY: 0, width: 640, height: 480 } }),
+    nativeCapture: async () => ({ data: Buffer.from('png'), frame: { window, output: 'DP-1', outputX: 0, outputY: 0, width: 640, height: 480 } }),
     captureForInput: async () => ({ snapshotId: 'snap-1', width: 800, height: 600 }),
     input: async (...args: unknown[]) => { calls.push(['input', ...args]); return { dispatched: true } },
     windowAction: async (...args: unknown[]) => { calls.push(['windowAction', ...args]) },
@@ -135,7 +125,7 @@ it('maps Linux discovery and screenshot operations to the official CUA wire prot
   const screenshot = await reply(channel, { method: 'screenshot', params: { appHandle: app.result.appHandle, windowId: 'linux-window:7' } })
   const shot = NativeScreenshotResult.parse(screenshot.result)
   expect(shot).toMatchObject({ mimeType: 'image/png', windowId: 'linux-window:7', pixelWidth: 640, pixelHeight: 480 })
-  expect(Buffer.from(shot.data, 'base64').subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a')
+  expect(Buffer.from(shot.data, 'base64').toString()).toBe('png')
   channel.close()
 })
 
@@ -157,6 +147,40 @@ it('exposes accessibility element ids and maps invoke/performAction to the backe
   const bad = await reply(channel, { method: 'performAction', params: { appHandle: app.result.appHandle, windowId: 'linux-window:7', snapshotId: parsed2.snapshotId, elementId: 'e2', action: 'nope' } })
   expect(bad.error.message).toContain('does not advertise')
   channel.close()
+})
+
+it('reports inactive workspaces consistently and selects the focused visible window in either order', async () => {
+  const { backend } = fakeBackend()
+  const state = await backend.state()
+  state.workspaces.push({ ...state.workspaces[0], id: 2, is_active: false })
+  const current = state.windows[0]
+  const hidden = { ...current, id: 8, is_focused: false, workspace_id: 2 }
+  const other = { ...current, id: 9, is_focused: false }
+  const capture = vi.spyOn(backend, 'captureForInput')
+  const channel = createLinuxCuaChannel({ backend, config: {} as Config })
+  const params = { appHandle: current.app_id }
+  try {
+    for (const windows of [[hidden, other, current], [current, other, hidden]]) {
+      state.windows = windows
+      const list = WindowsResult.parse((await reply(channel, { method: 'listWindows', params })).result)
+      const summary = StateResult.parse((await reply(channel, { method: 'getState', params })).result)
+      expect(list.find(w => w.windowId === 'linux-window:8')).toMatchObject({ isOnScreen: false, onCurrentSpace: false })
+      expect(summary.windows).toEqual(list)
+      expect((await reply(channel, { method: 'typeText', params: { ...params, text: 'fixture' } })).result.dispatched).toBe(true)
+      expect(capture.mock.calls.at(-1)?.[0]).toBe(7)
+    }
+    current.is_focused = false
+    const ambiguous = await reply(channel, { method: 'pressKey', params: { ...params, key: 'Return' } })
+    expect(ambiguous.error.message).toContain('windowId')
+    expect(capture).toHaveBeenCalledTimes(2)
+    const explicit = await reply(channel, { method: 'show', params: { ...params, windowId: 'linux-window:8' } })
+    expect(explicit.result.windowId).toBe('linux-window:8')
+    other.visible = false
+    const only = await reply(channel, { method: 'activate', params })
+    expect(only.result.windowId).toBe('linux-window:7')
+    const wrong = await reply(channel, { method: 'getState', params: { appHandle: 'other.app', windowId: 'linux-window:7' } })
+    expect(wrong.error.message).toContain('Window not found')
+  } finally { channel.close(); await channel.waitForClose(); await backend.queue.dispose() }
 })
 
 it('converts relative coordinates and official modifier names for Linux input', async () => {
@@ -181,7 +205,7 @@ it('uses native CUA units once for 4K pointers and keeps stored-image scaling fo
   layout.window_offset_in_tile = [2, 3]
   Object.assign(state.outputs['DP-1'].logical, { width: 4000, height: 2400, x: -4000, scale: 1.25 })
   const pointer = vi.fn(async (_event: unknown) => {})
-  const capture = vi.fn(async () => pngHeader(3840, 2160))
+  const capture = vi.fn(async () => Buffer.from('fixture'))
   const observe = vi.fn(async () => state)
   const desktop = { name: 'fixture', state: observe, capture, pointer } as unknown as Desktop
   const config = { readOnly: { get: () => false }, allowedAppIds: [], maxImageBytes: 1024, maxSnapshots: 8,
@@ -214,6 +238,47 @@ it('uses native CUA units once for 4K pointers and keeps stored-image scaling fo
     expect((await send('click', { x: 0, y: 0 })).error.message).toContain('Focus')
     expect(pointer).toHaveBeenCalledTimes(4)
   } finally { channel.close(); await channel.waitForClose(); await backend.dispose() }
+})
+
+it('opens a monitor explicitly on its own CUA channel and reports real portal pixels alongside logical KWin bounds', async () => {
+  const { backend, config, signal, requests, window, fixture } = portalFixture()
+  const channel = createLinuxCuaChannel({ backend, config })
+  const other = createLinuxCuaChannel({ backend, config })
+  const list = async (target = channel) => NativeAppsResult.parse((await reply(target, { method: 'listApps', params: {} })).result)
+  try {
+    await backend.initialize(signal)
+    const apps = await list()
+    expect(apps).toHaveLength(1)
+    expect(requests).toEqual([{ operation: 'probe' }])
+    const monitor = { appHandle: apps[0]!.id, windowId: 'linux-window:0' }
+    const selected = await reply(channel, { method: 'screenshot', params: monitor })
+    expect(selected.error).toBeUndefined()
+    expect(NativeScreenshotResult.parse(selected.result)).toMatchObject({ pixelWidth: 2560, pixelHeight: 1440,
+      bounds: { x: -1280, y: 45, width: 1280, height: 720 } })
+    const appHandle = (await list()).find(a => a.identity === window.appId)!.id
+    const [editor] = WindowsResult.parse((await reply(channel, { method: 'listWindows', params: { appHandle } })).result)
+    expect(editor?.bounds).toEqual({ x: -1260, y: 75, width: 640, height: 420 })
+    const params = { appHandle, windowId: editor!.windowId }
+    const image = await reply(channel, { method: 'screenshot', params })
+    expect(NativeScreenshotResult.parse(image.result)).toMatchObject({ pixelWidth: 1280, pixelHeight: 840, bounds: editor!.bounds })
+    expect(await list(other)).toHaveLength(1)
+    expect((await reply(other, { method: 'screenshot', params })).error).toBeDefined()
+    expect((await reply(channel, { method: 'click', params: { ...params, x: 100, y: 80 } })).result.dispatched).toBe(true)
+    expect(requests.at(-1)).toMatchObject({ operation: 'pointer', x: 120, y: 110 })
+    window.clear = false
+    const previous = requests.length
+    expect((await reply(channel, { method: 'screenshot', params })).error).toBeDefined()
+    expect(requests.slice(previous).some(r => r.operation === 'capture')).toBe(false)
+    expect(requests.filter(r => r.operation === 'open')).toHaveLength(1)
+    other.close(); await other.waitForClose()
+    expect(fixture.closed).toBe(1)
+    channel.close(); await channel.waitForClose()
+    expect(fixture.closed).toBe(2)
+  } finally {
+    channel.close(); other.close()
+    await Promise.all([channel.waitForClose(), other.waitForClose()])
+    await backend.dispose()
+  }
 })
 
 it('answers capability queries without accessing a display', async () => {

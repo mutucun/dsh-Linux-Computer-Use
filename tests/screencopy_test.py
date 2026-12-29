@@ -113,6 +113,25 @@ class ScreencopyTests(unittest.TestCase):
             self.assertEqual(display.source.capture(request(live=True))[1], b'fixture')
             self.assertEqual(encode.call_count, 2)
 
+    def test_foreground_compare_requires_a_fresh_copy_and_no_damage_or_guard(self):
+        display = Display()
+        display.source.version = 3
+        with patch.object(sc, 'encode', return_value=b'fixture') as encode:
+            digest = display.source.capture(request(live=True))[0]['rawDigest']
+            options = request(live=True, compare=digest)
+            sc.validate(options)
+            header, data = display.source.capture(options)
+            self.assertEqual((header.get('unchanged'), data), (True, b''))
+            display.frames[-1].copy.assert_called_once()
+            display.frames[-1].copy_with_damage.assert_not_called()
+            encode.assert_called_once()
+            display.invert = 1
+            self.assertEqual(display.source.capture(options)[1], b'fixture')
+            for change in [dict(live=False), dict(damage=True), dict(guard=True), dict(previous=digest),
+                           dict(compare=None), dict(compare='a'*63), dict(compare='A'*64)]:
+                with self.subTest(fields=change), self.assertRaises(ValueError):
+                    sc.validate(dict(options, **change))
+
     def test_live_digest_binds_geometry_format_and_direction(self):
         display = Display()
         with patch.object(sc, 'encode', return_value=b'fixture'):
@@ -128,6 +147,31 @@ class ScreencopyTests(unittest.TestCase):
                 display.layout, display.invert = layout, flag
                 with self.subTest(layout=layout, flag=flag):
                     self.assertEqual(capture(baseline)[1], b'fixture')
+
+    def test_change_tracking_is_opt_in_and_bound_to_the_requested_digest(self):
+        display = Display()
+        display.release = True
+        try:
+            with patch.object(sc, 'encode', return_value=b'fixture'):
+                first, _ = display.source.capture(request(live=True, trackChanges=True))
+                self.assertNotIn('changeMask', first)
+                display.source.cache['pixels'][0] = 1
+                second, _ = display.source.capture(request(live=True, compare=first['rawDigest'], trackChanges=True))
+                self.assertEqual(second.get('changeMask'), 1)
+                display.source.cache['pixels'][0] = 2
+                other, _ = display.source.capture(request(live=True, compare='0'*64, trackChanges=True))
+                self.assertNotIn('changeMask', other)
+                display.invert = 1
+                reverse, _ = display.source.capture(request(live=True, compare=other['rawDigest'], trackChanges=True))
+                self.assertNotIn('changeMask', reverse)
+                display.source.cache['pixels'][0] = 3
+                flipped, _ = display.source.capture(request(live=True, compare=reverse['rawDigest'], trackChanges=True))
+                self.assertEqual(flipped.get('changeMask'), 1 << 12)
+                for options in [dict(trackChanges=True), dict(live=True, trackChanges=1), dict(live=True, trackChanges=True, guard=True)]:
+                    with self.subTest(options=options), self.assertRaises(ValueError):
+                        sc.validate(request(**options))
+        finally:
+            display.source.close()
 
     def test_live_and_old_replies_can_share_a_channel(self):
         display = Display()
@@ -176,6 +220,48 @@ class ScreencopyTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 os.fstat(pool.fd)
 
+    def test_late_release_reuses_the_buffer_only_after_sync(self):
+        for lag in (1, 2):
+            display = Display()
+            sync = display.registry.sync
+
+            def flush():
+                sync()
+                if len(display.frames) >= lag:
+                    buffer = display.frames[-lag].copy.call_args.args[0]
+                    buffer.destroy.assert_not_called()
+                    buffer.events.release.emit()
+
+            display.registry.sync = flush
+            try:
+                replies = [display.source.capture(request(live=True, guard=True))[0] for _ in range(20)]
+                self.assertEqual(len(display.pools), lag)
+                self.assertEqual(sum(bool(r.get('bufferReused')) for r in replies), 20 - lag)
+            finally:
+                display.source.close()
+            for pool in display.pools:
+                pool.destroy.assert_called_once()
+                pool.create_buffer.return_value.destroy.assert_called_once()
+                with self.assertRaises(OSError):
+                    os.fstat(pool.fd)
+
+    def test_never_reuses_a_busy_buffer_and_bounds_all_retained_mappings(self):
+        for budget, retained in [(1600, 2), (1000, 1)]:
+            display = Display()
+            try:
+                with patch.object(sc, 'BUFFER_BUDGET', budget):
+                    for _ in range(8):
+                        header, _ = display.source.capture(request(live=True, guard=True))
+                        self.assertFalse(header['bufferReused'])
+                        pending = [pool for pool in display.pools if not pool.destroy.called]
+                        self.assertLessEqual(len(pending), retained)
+                        self.assertLessEqual(sum(os.fstat(pool.fd).st_size for pool in pending), budget)
+                    self.assertEqual(len(pending), retained)
+            finally:
+                display.source.close()
+            for pool in display.pools:
+                pool.destroy.assert_called_once()
+
     def test_damage_timeout_returns_idle_without_encoding(self):
         display = Display()
         display.damage_timeout = True
@@ -186,6 +272,67 @@ class ScreencopyTests(unittest.TestCase):
             self.assertEqual(data, b'')
             encode.assert_not_called()
         self.assertTrue(display.frames[0].copy_with_damage.called)
+
+    def test_guard_requires_an_exclusive_live_request(self):
+        sc.validate(request(live=True, guard=True))
+        for fields in [dict(guard=True), dict(guard=1, live=True), dict(guard=False, live=True),
+                       dict(guard=True, live=True, previous='a'*64), dict(guard=True, live=True, damage=True)]:
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                sc.validate(request(**fields))
+
+    def test_guard_waits_for_ready_and_releases_without_encoding_or_hashing(self):
+        display = Display()
+        display.release = True
+        with patch.object(sc, 'encode', return_value=b'fixture') as encode, patch.object(sc.hashlib, 'sha256') as digest:
+            try:
+                for reused in [False, True]:
+                    header, data = display.source.capture(request(live=True, guard=True))
+                    self.assertEqual((header.get('guard'), header.get('width'), header.get('height')), (True, 16, 8))
+                    self.assertEqual((header['encodeMs'], data), (0, b''))
+                    self.assertEqual(header.get('bufferReused', False), reused)
+                    self.assertNotIn('rawDigest', header)
+                    display.frames[-1].copy.assert_called_once()
+                    display.frames[-1].destroy.assert_called_once()
+                display.invert = 2
+                with self.assertRaises(sc.Unsupported):
+                    display.source.capture(request(live=True, guard=True))
+                encode.assert_not_called()
+                digest.assert_not_called()
+            finally:
+                display.source.close()
+
+    def test_changed_layout_disables_damage_and_idle_discards_in_flight_buffers(self):
+        display = Display()
+        display.source.version = 3
+        with patch.object(sc, 'encode', return_value=b'fixture'):
+            header, _ = display.source.capture(request(live=True))
+            display.layout = (1, 20, 10, 96)
+            changed, _ = display.source.capture(request(live=True, previous=header['rawDigest'], damage=True))
+            display.frames[-1].copy.assert_called_once()
+            display.frames[-1].copy_with_damage.assert_not_called()
+            display.damage_timeout = True
+            idle, _ = display.source.capture(request(live=True, previous=changed['rawDigest'], damage=True))
+            self.assertTrue(idle['idle'])
+            self.assertIsNone(display.source.cache)
+            display.frames[-1].destroy.assert_called_once()
+            display.pools[-1].create_buffer.return_value.destroy.assert_called_once()
+
+    def test_hotplug_during_damage_wait_is_not_reported_as_idle(self):
+        display = Display()
+        display.source.version = 3
+        original = display.registry.wait
+
+        def wait(done, timeout=None):
+            if timeout is not None:
+                display.registry.advertised[1] = ('wl_output', 4)
+                raise TimeoutError
+            return original(done)
+
+        with patch.object(sc, 'encode', return_value=b'fixture'):
+            header, _ = display.source.capture(request(live=True))
+            display.registry.wait = wait
+            with self.assertRaises(sc.Identity):
+                display.source.capture(request(live=True, previous=header['rawDigest'], damage=True))
 
     def test_validates_format_stride_and_memory_before_allocation(self):
         sc.check_buffer(request(), 1, 20, 10, 96)
