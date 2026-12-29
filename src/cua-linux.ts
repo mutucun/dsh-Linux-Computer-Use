@@ -9,6 +9,7 @@ import type { NativeChannel, NativeClientConfig } from '@deepseek-ai/dsh-cua/nat
 import type { DesktopBackend } from './backend.ts'
 import type { Config } from './config.ts'
 import { SCROLL_UNITS_PER_LINE } from './input.ts'
+import { pngDimensions } from './png.ts'
 
 type LinuxCuaOptions = { backend: DesktopBackend; config: Config }
 type Request = { id: string; method: string; params: Record<string, any> }
@@ -74,6 +75,9 @@ function capabilities(config: Config) {
 function bounds(state: any, window: any) {
   const output = state.outputs[window.output ?? state.workspaces.find((w: any) => w.id === window.workspace_id)?.output ?? '']?.logical
   const position = window.layout.tile_pos_in_workspace_view
+  if (output && (window.targetKind === 'portal' || window.targetKind === 'output')) {
+    return { x: output.x, y: output.y, width: output.width, height: output.height }
+  }
   if (!output || !position) return { x: 0, y: 0, width: window.layout.window_size[0], height: window.layout.window_size[1] }
   const [dx, dy] = window.layout.window_offset_in_tile
   return { x: output.x + Math.ceil(position[0] + dx), y: output.y + Math.ceil(position[1] + dy),
@@ -126,9 +130,12 @@ async function operation(request: Request, options: LinuxCuaOptions, owner: obje
   }
   if (request.method === 'screenshot') {
     const id = numericWindow(p.windowId)
-    if (!appWindows(p.appHandle).some(w => w.id === id)) throw new Error('Window not found')
-    const raw = await backend.nativeCapture(id, signal, 'window', state)
-    return { mimeType: 'image/png', data: raw.data.toString('base64'), pixelWidth: raw.frame.width, pixelHeight: raw.frame.height,
+    const target = appWindows(p.appHandle).find(w => w.id === id)
+    if (!target) throw new Error('Window not found')
+    const area = target.targetKind === 'portal' || target.targetKind === 'output' ? 'output' : 'window'
+    const raw = await backend.nativeCapture(id, signal, area, state)
+    const pixels = pngDimensions(raw.data)
+    return { mimeType: 'image/png', data: raw.data.toString('base64'), pixelWidth: pixels.width, pixelHeight: pixels.height,
       windowId: p.windowId, bounds: bounds(state, raw.frame.window), coordinateSpace: 'window-pixels' } as any
   }
   if (request.method === 'getState') {

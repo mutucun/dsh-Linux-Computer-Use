@@ -18,6 +18,17 @@ import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { HyprlandWindows, addressId, idAddress } from '../src/windows/hyprland.ts'
 import { transformName, windowOnOutput } from '../src/windows.ts'
 
+function pngHeader(width: number, height: number): Buffer {
+  const header = Buffer.alloc(24)
+  Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(header, 0)
+  header.writeUInt32BE(13, 8)
+  header.write('IHDR', 12, 'ascii')
+  header.writeUInt32BE(width, 16)
+  header.writeUInt32BE(height, 20)
+  return header
+}
+
+
 const rect = (x: number, y: number, width = 800, height = 600) => ({ x, y, width, height })
 
 /** Answers recorded fixtures by argv and records what the layer asked for. */
@@ -261,7 +272,7 @@ it('counts niri command launches across fallback and persistent transports with 
           if (!item) throw new Error('unexpected inventory query')
           return JSON.stringify(item[1])
         }
-        if (args[0] === 'grim') await writeFile(args.at(-1)!, 'fixture')
+        if (args[0] === 'grim') await writeFile(args.at(-1)!, pngHeader(100, 100))
         else if (args[0] !== 'wtype') throw new Error('unexpected command')
         return ''
       } }
@@ -269,7 +280,7 @@ it('counts niri command launches across fallback and persistent transports with 
       const windows = new NiriWindows(commands, config, helper, path)
       const desktop = new WaylandDesktop(commands, config, helper, windows, () => {
         launches++
-        return { capture: async () => ({ png: Buffer.from('fixture') }), close: async () => {} }
+        return { capture: async () => ({ png: pngHeader(100, 100) }), close: async () => {} }
       })
       const store = { saveImage: async () => ({ attachmentId: 'fixture', width: 640, height: 480 }) } as unknown as AttachmentStore
       const backend = new DesktopBackend(commands, config, store, desktop)

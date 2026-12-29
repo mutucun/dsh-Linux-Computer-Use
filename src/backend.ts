@@ -52,7 +52,7 @@ export class DesktopBackend {
   constructor(private readonly commands: Commands, private readonly config: Config, private readonly attachments: AttachmentStore,
     private readonly desktop: Desktop) {
     this.queue = new DesktopQueue(config.maxPendingCalls, config.commandTimeoutMs)
-    this.live = new LiveSessionManager(this)
+    this.live = new LiveSessionManager(this, config.liveSessionIdleMs)
   }
   get configForLive() { return this.config }
 

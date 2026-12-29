@@ -6,6 +6,8 @@ import { DesktopQueue } from '../src/commands.ts'
 import { Input } from '../src/backend.ts'
 import { SCROLL_UNITS_PER_LINE, scrollSteps } from '../src/input.ts'
 import { sessionEnvironment, Config } from '../src/index.ts'
+import { cropPng, decodePng, pngDimensions } from '../src/png.ts'
+import { KWinWindows } from '../src/windows/kwin.ts'
 
 function desktop(): DesktopState {
   return {
@@ -87,4 +89,33 @@ it('serializes calls, rejects overflow, cancels queued work and joins active tea
   expect((await settled).map(result => result.status)).toEqual(['rejected', 'rejected'])
   expect(secondStarted).toBe(false)
   await expect(queue.run(new AbortController().signal, async () => {})).rejects.toThrow('unloaded')
+})
+
+
+it('crops RGBA PNG scanlines to a KWin window rectangle', () => {
+  const data = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAHUlEQVR4nGNkYGD4b8QgwgDDLAw2IgwMDAhMWAAAn74Dg7oHwd0AAAAASUVORK5CYII=', 'base64')
+  expect(pngDimensions(data)).toEqual({ width: 4, height: 4 })
+  const cropped = decodePng(cropPng(data, { x: 1, y: 1, width: 2, height: 2, outputWidth: 4, outputHeight: 4 }))
+  expect(cropped.width).toBe(2)
+  expect(cropped.height).toBe(2)
+  expect([...cropped.data]).toEqual([50, 60, 40, 255, 100, 60, 60, 255, 50, 120, 60, 255, 100, 120, 80, 255])
+})
+
+it('reads KWin windows, caches short probes and invalidates on focus', async () => {
+  const calls: string[][] = []
+  const uuid = '11111111-2222-3333-4444-555555555555'
+  const payload = { windows: [{ uuid, title: 'Editor', appId: 'org.test.Editor', pid: 42, x: 10, y: 20, width: 640, height: 480, minimized: false, active: true }],
+    active: uuid, cursor: { x: 5, y: 6 } }
+  const commands = { async run(args: string[]) {
+    calls.push(args)
+    return args.at(-2) === 'focus' ? JSON.stringify({ dispatched: true }) : JSON.stringify(payload)
+  } }
+  const kwin = new KWinWindows(commands, 'python3')
+  const first = await kwin.probe(AbortSignal.timeout(1_000))
+  expect(first.windows[0]).toMatchObject({ appId: 'org.test.Editor', active: true, x: 10 })
+  await kwin.probe(AbortSignal.timeout(1_000))
+  expect(calls).toHaveLength(1)
+  await expect(kwin.focus(uuid, AbortSignal.timeout(1_000))).resolves.toEqual({ dispatched: true })
+  await kwin.probe(AbortSignal.timeout(1_000))
+  expect(calls.filter(args => args.at(-2) !== 'focus')).toHaveLength(2)
 })

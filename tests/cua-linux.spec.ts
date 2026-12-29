@@ -9,6 +9,17 @@ import type { Desktop } from '../src/desktop.ts'
 import type { Config } from '../src/config.ts'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 
+
+function pngHeader(width: number, height: number): Buffer {
+  const header = Buffer.alloc(24)
+  Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(header, 0)
+  header.writeUInt32BE(13, 8)
+  header.write('IHDR', 12, 'ascii')
+  header.writeUInt32BE(width, 16)
+  header.writeUInt32BE(height, 20)
+  return header
+}
+
 function fakeBackend() {
   const window = { id: 7, title: 'Editor', app_id: 'org.test.Editor', pid: 42, workspace_id: 1,
     output: 'DP-1', is_focused: true, visible: true,
@@ -19,7 +30,7 @@ function fakeBackend() {
   const backend = {
     queue: new DesktopQueue(8, 5_000),
     state: async () => state,
-    nativeCapture: async () => ({ data: Buffer.from('png'), frame: { window, output: 'DP-1', outputX: 0, outputY: 0, width: 640, height: 480 } }),
+    nativeCapture: async () => ({ data: pngHeader(640, 480), frame: { window, output: 'DP-1', outputX: 0, outputY: 0, width: 640, height: 480 } }),
     captureForInput: async () => ({ snapshotId: 'snap-1', width: 800, height: 600 }),
     input: async (...args: unknown[]) => { calls.push(['input', ...args]); return { dispatched: true } },
     windowAction: async (...args: unknown[]) => { calls.push(['windowAction', ...args]) },
@@ -124,7 +135,7 @@ it('maps Linux discovery and screenshot operations to the official CUA wire prot
   const screenshot = await reply(channel, { method: 'screenshot', params: { appHandle: app.result.appHandle, windowId: 'linux-window:7' } })
   const shot = NativeScreenshotResult.parse(screenshot.result)
   expect(shot).toMatchObject({ mimeType: 'image/png', windowId: 'linux-window:7', pixelWidth: 640, pixelHeight: 480 })
-  expect(Buffer.from(shot.data, 'base64').toString()).toBe('png')
+  expect(Buffer.from(shot.data, 'base64').subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a')
   channel.close()
 })
 
@@ -170,7 +181,7 @@ it('uses native CUA units once for 4K pointers and keeps stored-image scaling fo
   layout.window_offset_in_tile = [2, 3]
   Object.assign(state.outputs['DP-1'].logical, { width: 4000, height: 2400, x: -4000, scale: 1.25 })
   const pointer = vi.fn(async (_event: unknown) => {})
-  const capture = vi.fn(async () => Buffer.from('fixture'))
+  const capture = vi.fn(async () => pngHeader(3840, 2160))
   const observe = vi.fn(async () => state)
   const desktop = { name: 'fixture', state: observe, capture, pointer } as unknown as Desktop
   const config = { readOnly: { get: () => false }, allowedAppIds: [], maxImageBytes: 1024, maxSnapshots: 8,

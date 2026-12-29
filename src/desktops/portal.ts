@@ -10,7 +10,10 @@ import type { Config } from '../config.ts'
 import type { Helper } from '../helper.ts'
 import type { Desktop, PointerEvent } from '../desktop.ts'
 import type { Frame, DesktopState } from '../state.ts'
-import { outputTarget } from '../windows/generic.ts'
+import { outputTarget, targetId } from '../windows/generic.ts'
+import type { WindowRequest } from '../windows.ts'
+import { KWinWindows } from '../windows/kwin.ts'
+import { cropPng } from '../png.ts'
 
 const helperPath = fileURLToPath(new URL('../../helper/portal.py', import.meta.url))
 const Probe = z.object({ screencast: z.boolean(), remoteDesktop: z.boolean(), pointer: z.boolean(), keyboard: z.boolean() })
@@ -86,13 +89,17 @@ export class PortalDesktop implements Desktop {
   private active: Active | undefined
   private idle: NodeJS.Timeout | undefined
   private closing = Promise.resolve()
-  constructor(private readonly config: Config, private readonly connect: () => Connection, private readonly helper: Helper) {}
+  private kwinEnabled = false
+  private kwinIds = new Map<number, string>()
+  constructor(private readonly config: Config, private readonly connect: () => Connection, private readonly helper: Helper,
+    private readonly kwin?: KWinWindows) {}
 
   async initialize(signal: AbortSignal) {
     const connection = this.connect()
     try {
       this.available = Probe.parse(await connection.request({ operation: 'probe' }, signal))
-      return { desktop: 'wayland', compositor: this.name, ...this.available, windowActions: [],
+      this.kwinEnabled = this.kwin !== undefined && await this.kwin.detect(signal)
+      return { desktop: 'wayland', compositor: this.name, ...this.available, windowActions: this.kwinEnabled ? ['focus'] : [],
         capture: this.available.screencast && !this.config.allowedAppIds.length, requiresConsent: true }
     } finally { await connection.close() }
   }
@@ -126,8 +133,10 @@ export class PortalDesktop implements Desktop {
   }
 
   async prepareCapture(id: number, area: Frame['area'], owner: object | undefined, signal: AbortSignal, grantId?: string) {
-    if (id !== 0 || area !== 'output') throw new Error('Use windowId 0 with area: output to choose a monitor in the portal')
-    if (this.config.allowedAppIds.length) throw new Error('Monitor sharing is unavailable with allowedAppIds')
+    const monitor = id === 0 && area === 'output'
+    const kwinWindow = id !== 0 && area === 'window' && this.kwinEnabled && this.kwinIds.has(id)
+    if (!monitor && !kwinWindow) throw new Error('Use windowId 0 with area: output to choose a monitor in the portal, or a KWin windowId from observation')
+    if (monitor && this.config.allowedAppIds.length) throw new Error('Monitor sharing is unavailable with allowedAppIds')
     if (!this.available?.screencast) throw new Error('This desktop portal does not support monitor sharing')
     const input = !this.config.readOnly.get() && !!this.available?.remoteDesktop && (this.available.keyboard || this.available.pointer)
     if (grantId !== undefined) {
@@ -164,23 +173,54 @@ export class PortalDesktop implements Desktop {
         ? 'Portal monitor sharing cannot enforce allowedAppIds.' : 'No ScreenCast monitor source. Check the desktop portal backend.'] }
     }
     const target = outputTarget('Shared monitor', session?.sessionId ?? 'pending')
+    const windows: DesktopState['windows'] = [target]
+    const notices = [session ? `Shared monitor. Granted pointer=${session.pointer}, keyboard=${session.keyboard}. Keyboard follows desktop focus.`
+      : 'Use niri_capture with windowId 0 and area=output. The system portal will ask the user to select one monitor.']
+    if (this.kwinEnabled && this.kwin) {
+      if (!session) {
+        notices.push('KDE window inventory becomes available after the first portal capture.')
+      } else {
+        try {
+          const probe = await this.kwin.probe(signal)
+          const ids = new Map<number, string>()
+          for (const item of probe.windows) {
+            const uuid = item.uuid.toLowerCase()
+            const id = targetId('kwin', uuid)
+            if (ids.has(id)) continue
+            ids.set(id, uuid)
+            windows.push({
+              id, title: item.title ?? null, app_id: item.appId ?? null, pid: item.pid ?? null,
+              workspace_id: null, is_focused: item.active === true,
+              visible: item.minimized !== true, output: 'Shared monitor',
+              layout: { tile_pos_in_workspace_view: [item.x, item.y], window_offset_in_tile: [0, 0], window_size: [item.width, item.height] },
+            })
+          }
+          this.kwinIds = ids
+          const cursor = probe.cursor ? ` cursor=(${Math.round(probe.cursor.x)},${Math.round(probe.cursor.y)})` : ''
+          notices.push(`KWin inventory: ${ids.size} window(s), active=${probe.active ?? 'none'}${cursor}.`)
+        } catch (error) {
+          signal.throwIfAborted()
+          notices.push(`KWin window inventory unavailable: ${String(error).split('\n')[0]?.slice(0, 160)}`)
+        }
+      }
+    }
     return {
-      windows: [target], workspaces: [], outputs: session ? { 'Shared monitor': { logical: {
+      windows, workspaces: [], outputs: session ? { 'Shared monitor': { logical: {
         x: 0, y: 0, width: session.width, height: session.height, scale: 1, transform: 'Normal',
       } } } : {},
-      notices: [session ? `Shared monitor. Granted pointer=${session.pointer}, keyboard=${session.keyboard}. Keyboard follows desktop focus.`
-        : 'Use niri_capture with windowId 0 and area=output. The system portal will ask the user to select one monitor.'],
+      notices,
     }
   }
 
   async capture(frame: Frame, signal: AbortSignal) {
-    if (frame.window.sessionId !== this.active?.sessionId) throw new Error('Portal selection changed')
+    if (frame.window.targetKind === 'portal' && frame.window.sessionId !== this.active?.sessionId) throw new Error('Portal selection changed')
     const root = await mkdtemp(join(tmpdir(), 'dsh-portal-'))
     try {
       const path = join(root, 'frame.png')
       z.object({ captured: z.literal(true) }).parse(await this.request({ operation: 'capture', path, maxBytes: this.config.maxImageBytes }, signal))
       if ((await stat(path)).size > this.config.maxImageBytes) throw new Error('Screenshot exceeds maxImageBytes')
-      return await readFile(path)
+      const data = await readFile(path)
+      return frame.area === 'window' && frame.window.targetKind !== 'portal' ? cropPng(data, frame) : data
     } finally { await rm(root, { recursive: true, force: true }) }
   }
 
@@ -189,13 +229,24 @@ export class PortalDesktop implements Desktop {
     Ack.parse(await this.request(request, signal))
   }
   pointer(event: PointerEvent, frame: Frame, signal: AbortSignal) {
-    if (frame.window.sessionId !== this.active?.sessionId) throw new Error('Portal selection changed')
+    if (frame.window.targetKind === 'portal' && frame.window.sessionId !== this.active?.sessionId) throw new Error('Portal selection changed')
     return this.send('pointer', { operation: 'pointer', kind: event.kind, button: event.button, axis: event.axis,
       amount: event.amount, ...event.point, toX: event.target?.x, toY: event.target?.y }, signal)
   }
   type(text: string, signal: AbortSignal) { return this.send('keyboard', { operation: 'type', text }, signal) }
   key(key: string, modifiers: string[], signal: AbortSignal) { return this.send('keyboard', { operation: 'key', key, modifiers }, signal) }
-  async windowAction(): Promise<never> { throw new Error('The sharing portal does not manage application windows') }
+  async windowAction(request: WindowRequest, signal: AbortSignal) {
+    if (request.action === 'focus' && this.kwinEnabled && this.kwin) {
+      const uuid = this.kwinIds.get(request.windowId)
+      if (!uuid) throw new Error('KWin window is stale; observe again')
+      await this.kwin.focus(uuid, signal)
+      await new Promise(resolve => setTimeout(resolve, 120))
+      return
+    }
+    throw new Error(request.action === 'focus'
+      ? 'KDE/KWin window inventory is not available; observe again'
+      : 'The portal window layer supports only focus on KDE windows')
+  }
   tree(request: object, signal: AbortSignal) { return this.helper({ ...request, platform: 'portal' }, signal) }
   activate(request: object, signal: AbortSignal) { return this.tree(request, signal) }
 }

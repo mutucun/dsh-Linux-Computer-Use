@@ -1,5 +1,11 @@
 # 变更日志
 
+## 未发布
+
+- KDE Plasma Wayland（portal）新增 KWin 窗口后端：通过 KWin D-Bus 读取真实窗口清单、焦点、几何与光标位置；支持按窗口裁剪截图和 `focus`，可用 `kdeWindows: false` 关闭。
+- `snapshotTtlMs` 默认值从 30 秒提高到 5 分钟；新增 `liveSessionIdleMs`（默认 3 分钟）控制实时会话空闲回收。
+- 官方 CUA：portal 模式下 `listApps`/`listWindows` 能看到真实应用窗口；截图按实际 PNG 像素上报尺寸，并修复 portal/输出目标截图与坐标边界。
+
 按版本倒序。每版都经过 `pnpm typecheck`、`pnpm lint`、`pnpm test`、`pnpm test:helper`。
 
 ## 0.13.1

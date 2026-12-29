@@ -76,7 +76,7 @@ it('rejects stale focus, coordinates, wrong token kinds and token reuse before i
 })
 
 it('evicts old capabilities and rejects expired tokens without typing', async () => {
-  const f = await setup({ readOnly: false, maxSnapshots: 1 }); await f.provider.await()
+  const f = await setup({ readOnly: false, maxSnapshots: 1, snapshotTtlMs: 30_000 }); await f.provider.await()
   const old = await f.snapshot()
   const clock = vi.spyOn(Date, 'now').mockReturnValue(1000)
   const recent = await f.snapshot()

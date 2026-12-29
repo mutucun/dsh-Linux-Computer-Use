@@ -32,7 +32,9 @@ These settings belong to the `computer-use-archlinux` Cordis entry. `readOnly` c
 | `maxOutputBytes` | `1048576` | Per-command stdout/stderr retention; truncated stdout rejects |
 | `maxImageBytes` | `16777216` | PNG file size limit before attachment normalization |
 | `maxSnapshots` | `16` | In-memory observation capabilities; oldest evicted first |
-| `snapshotTtlMs` | `30000` | Capability lifetime from observation completion |
+| `snapshotTtlMs` | `300000` | Capability lifetime from observation completion |
+| `liveSessionIdleMs` | `180000` | Idle time before a live desktop session is released |
+| `kdeWindows` | `true` | On KDE Plasma Wayland portal sessions, add KWin window inventory, focus and window-cropped screenshots |
 | `liveMaxFrameAgeMs` | `1500` | Maximum live observation age before a fresh check, 50–30000 ms. A missed refresh also triggers a check. |
 | `liveAdaptiveRefresh` | `true` | Slow down on unchanged frames and speed up after changes. Set `false` to keep the 500 ms interval. Active reads and actions reset the timer; intermediate batch frames are not saved as attachments. |
 | `maxPendingCalls` | `32` | Running plus queued calls; overflow rejects |
@@ -49,6 +51,8 @@ Before any desktop command, startup resolves an interpreter that can import `way
 The native Wayland worker uses `python-wayland` and `pycairo` in the selected Python environment. It accepts `Normal` and `Flipped180` outputs with integer logical extents. The latter is a vertical flip, used by nested niri. Region requests keep their logical coordinates. The encoder combines the output flip with the frame's `Y_INVERT` flag.
 
 `auto` uses `grim -s 1` for custom `grimCommand` settings, other transforms or fractional logical extents. If the worker is unavailable, it falls back to `grim` for 30 seconds before retrying. Cancellation, identity changes, invalid payloads and size violations fail the current request. The native worker limits the shared buffer and encoded reply to 128 MiB each, with `maxImageBytes` also applied to the PNG. X11 uses ImageMagick `import`. Portal screenshots use PipeWire and GStreamer.
+
+On KDE Plasma Wayland the portal adapter can additionally query KWin through its session D-Bus: `WindowsRunner` enumerates real windows, `getWindowInfo` supplies client geometry, and a short KWin script reports the active window and cursor position. Real windows appear after the first portal capture grants monitor access. `niri_capture` crops window screenshots from the portal monitor frame, and `niri_window` supports `focus` for these windows. Set `kdeWindows: false` to disable this KDE layer.
 
 The plugin rechecks window geometry and focus for input. Ordinary tools use stored-image pixels. The official CUA host converts to window units before native dispatch. Output-local logical coordinates are inverse-transformed before virtual-pointer input.
 

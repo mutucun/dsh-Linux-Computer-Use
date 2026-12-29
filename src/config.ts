@@ -41,6 +41,8 @@ export interface Config {
   maxImageBytes: number
   maxSnapshots: number
   snapshotTtlMs: number
+  liveSessionIdleMs: number
+  kdeWindows: boolean
   liveMaxFrameAgeMs: number
   liveAdaptiveRefresh: boolean
   maxPendingCalls: number
@@ -85,7 +87,9 @@ export const Config: any = s.object({ // eslint-disable-line @typescript-eslint/
   maxOutputBytes: s.number().step(1).min(1024).max(Number.MAX_SAFE_INTEGER).default(1_048_576),
   maxImageBytes: s.number().step(1).min(1024).max(Number.MAX_SAFE_INTEGER).default(16_777_216),
   maxSnapshots: s.number().step(1).min(1).max(256).default(16),
-  snapshotTtlMs: duration(30_000),
+  snapshotTtlMs: duration(300_000),
+  liveSessionIdleMs: duration(180_000),
+  kdeWindows: s.boolean().default(true),
   liveMaxFrameAgeMs: s.number().step(1).min(50).max(30_000).default(1_500),
   liveAdaptiveRefresh: s.boolean().default(true),
   maxPendingCalls: s.number().step(1).min(1).max(1024).default(32),
