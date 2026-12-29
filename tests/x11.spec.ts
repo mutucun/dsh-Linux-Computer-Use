@@ -58,6 +58,18 @@ it('extracts app identity, pid and desktop from xprop output', () => {
   expect(parseProps('')).toEqual({ appId: null, pid: null, desktop: null })
 })
 
+it('passes window-local crops and root-relative output crops to ImageMagick', async () => {
+  const { layer, commands } = desktop()
+  const signal = AbortSignal.timeout(3_000)
+  const state = await layer.state(signal)
+  const region = { x: 10, y: 20, width: 300, height: 150 }
+  commands.onCommand = async argv => { if (argv[0] === 'import') await writeFile(argv.at(-1)!, 'fixture') }
+  await layer.capture(frameFor(state, 52428803, 'window', region), signal)
+  expect(commands.calls.at(-1)?.slice(1, -1)).toEqual(['-window', '52428803', '-crop', '300x150+10+20'])
+  await layer.capture(frameFor(state, 52428803, 'output', region), signal)
+  expect(commands.calls.at(-1)?.slice(1, -1)).toEqual(['-window', 'root', '-crop', '300x150+10+20'])
+})
+
 it('maps X11 windows onto the shared state shape', async () => {
   const { layer } = desktop()
   const state = await layer.state(new AbortController().signal)

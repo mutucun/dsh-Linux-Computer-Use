@@ -5,11 +5,12 @@ import { z } from 'zod'
 import type { Config } from './config.ts'
 import type { Commands } from './commands.ts'
 import { DesktopQueue } from './commands.ts'
-import { frameFor, mapPoint, type DesktopState, type Frame } from './state.ts'
+import { frameFor, mapPoint, type DesktopState, type Frame, type Region } from './state.ts'
 import { allowedWindows, type WindowRequest } from './windows.ts'
-import type { CaptureHint, Desktop } from './desktop.ts'
+import type { CaptureHint, Desktop, LiveSample } from './desktop.ts'
 import { targetId } from './windows/generic.ts'
-import { LiveSessionManager } from './live-session.ts'
+import { LiveSessionManager, type FrameTimings } from './live-session.ts'
+import type { TransportCounts } from './helper.ts'
 import { checkInput, Input } from './input.ts'
 export { Input } from './input.ts'
 
@@ -21,9 +22,19 @@ const Tree = z.object({ nodes: z.array(AccessibleNode), truncated: z.boolean() }
 const AccessibleIdentity = z.object({ pid: z.number().int().positive(), title: z.string().min(1) })
 const AccessibleList = z.object({ targets: z.array(AccessibleIdentity) })
 type SemanticTarget = { id: number; pid: number; title: string; fingerprint?: string }
+type Observation = {
+  data: { snapshotId: z.infer<typeof SnapshotId>; windowId: number; area: Frame['area']; output: string;
+    width: number; height: number; coordinates: 'stored-image-pixels'; region?: Region; changedRegions?: Region[] }
+  image: ImageAttachmentRef
+}
 /** Private to one live stream. Never serialized into tool results. */
 export interface LiveCapture {
+  region?: Region
+  trackChanges?: boolean
+  counters: TransportCounts
+  timings?: FrameTimings
   grantId?: string
+  afterInput?: true
   transport?: { capture: string; inventory: string }
   hint?: CaptureHint
   attachmentSaves: number
@@ -42,6 +53,20 @@ type Snapshot = { owner: object | undefined; expires: number } & (
   | { kind: 'tree'; nodes: z.infer<typeof AccessibleNode>[]; target: SemanticTarget }
 )
 
+/** Change hints describe the stored image, including any host-side resizing. */
+function changedRegions(image: ImageAttachmentRef, mask?: number): Region[] {
+  const { width, height } = image
+  if (!mask || mask === 65535 || Math.min(width, height) < 4) return [{ x: 0, y: 0, width, height }]
+  const result: Region[] = []
+  for (let bit = 0; bit < 16; bit++) {
+    if (!(mask & (1 << bit))) continue
+    const col = bit % 4, row = Math.floor(bit / 4)
+    const x = Math.floor(width * col / 4), y = Math.floor(height * row / 4)
+    result.push({ x, y, width: Math.ceil(width * (col + 1) / 4) - x, height: Math.ceil(height * (row + 1) / 4) - y })
+  }
+  return result
+}
+
 /** Stateful provider implementation; the plugin owns its queue and all registrations. */
 export class DesktopBackend {
   readonly queue: DesktopQueue
@@ -56,8 +81,8 @@ export class DesktopBackend {
   }
   get configForLive() { return this.config }
 
-  watchChanges(notify: () => void): () => void {
-    return this.desktop.watchChanges?.(notify) ?? (() => {})
+  watchChanges(notify: () => void, windowId?: number): () => void {
+    return this.desktop.watchChanges?.(notify, windowId) ?? (() => {})
   }
 
   /** Verify the selected compositor and required protocols without moving input.
@@ -101,44 +126,92 @@ export class DesktopBackend {
    * @param live - optional per-session grant and last observation.
    * @returns a durable image reference and input-coordinate metadata.
    */
-  async capture(windowId: number, owner: object | undefined, signal: AbortSignal, area: 'window' | 'output' = 'window', live?: LiveCapture) {
+  capture(windowId: number, owner: object | undefined, signal: AbortSignal, area?: Frame['area'], live?: undefined, region?: Region): Promise<Observation>
+  capture(windowId: number, owner: object | undefined, signal: AbortSignal, area: Frame['area'], live: LiveCapture): Promise<Observation | undefined>
+  async capture(windowId: number, owner: object | undefined, signal: AbortSignal, area: Frame['area'] = 'window', live?: LiveCapture, region?: Region): Promise<Observation | undefined> {
     await this.desktop.prepareCapture?.(windowId, area, owner, signal, live?.grantId)
-    const hint = live?.hint
-    const { frame, data } = await this.nativeCapture(windowId, signal, area, undefined, hint)
-    const meta = this.desktop.captureMeta?.()
     signal.throwIfAborted()
-    // Compare source bytes before paying for normalization and durable storage.
-    // Only the immutable image reference is reused, never an input capability.
-    const digest = live ? createHash('sha256').update(data).digest('hex') : undefined
+    const beforeState = performance.now()
+    const frame = frameFor(await this.state(signal), windowId, area, live?.region ?? region)
+    const initialMs = performance.now() - beforeState
     const cached = live?.last
-    const reuse = cached && cached.digest === digest && cached.fingerprint === frame.fingerprint && cached.valid()
-    const image = reuse ? cached.image : await this.attachments.saveImage({ data, mediaType: 'image/png', name: 'niri-window.png' })
+    const expected = live?.hint?.compare ?? live?.hint?.previous
+    // An acknowledged batch consumes its old snapshot. Only its immutable image
+    // can be compared, and only after a full new copy of the same target.
+    const postInput = Boolean(live?.afterInput && live.hint?.compare)
+    const hint = expected && cached?.fingerprint === frame.fingerprint && cached.rawDigest === expected && (postInput || cached.valid())
+      ? live?.hint : undefined
+    const request: CaptureHint = hint ?? { live: true }
+    if (live?.trackChanges) request.trackChanges = true
+    const { sample, verifyMs } = await this.checkedSample(frame, signal, live ? request : undefined)
+    signal.throwIfAborted()
+    let attachmentMs = 0
+    let image: ImageAttachmentRef
+    let digest: string | undefined
+    if (sample.kind === 'guard') throw new Error('Unexpected batch guard in live capture')
+    if (sample.kind !== 'png') {
+      if (!hint || !cached || (!postInput && !cached.valid()) || live?.last !== cached ||
+          (sample.kind === 'idle' ? !hint.damage || postInput : sample.rawDigest !== expected)) {
+        throw new Error('Invalid live capture reference; observe again')
+      }
+      if (sample.kind === 'idle') return undefined
+      digest = cached.digest
+      image = cached.image
+    } else {
+      digest = live ? createHash('sha256').update(sample.data).digest('hex') : undefined
+      if (cached && cached.digest === digest && cached.fingerprint === frame.fingerprint && cached.valid()) image = cached.image
+      else {
+        const beforeSave = performance.now()
+        image = await this.attachments.saveImage({ data: sample.data, mediaType: 'image/png', name: 'niri-window.png' })
+        attachmentMs = Math.round(performance.now() - beforeSave)
+        if (live) live.attachmentSaves++
+      }
+    }
     signal.throwIfAborted()
     cached?.release()
     const expires = Date.now() + this.config.snapshotTtlMs
     const snapshotId = this.remember({ kind: 'image', owner, frame, image, expires, ...(live ? { fresh: live.fresh } : {}) })
     if (live && digest !== undefined) {
+      live.timings = { captureMs: sample.captureMs ?? null, encodeMs: sample.encodeMs ?? null,
+        ipcMs: Math.round(initialMs + verifyMs), attachmentMs }
       live.transport = this.desktop.transport?.() ?? { capture: this.desktop.name, inventory: this.desktop.name }
-      if (!reuse) live.attachmentSaves++
       if (frame.window.sessionId) live.grantId = frame.window.sessionId
-      live.last = { fingerprint: frame.fingerprint, digest, ...(meta?.rawDigest ? { rawDigest: meta.rawDigest } : {}), image,
+      live.last = { fingerprint: frame.fingerprint, digest, ...(sample.rawDigest ? { rawDigest: sample.rawDigest } : {}), image,
         valid: () => this.snapshots.has(snapshotId) && expires > Date.now(),
         release: () => { this.snapshots.delete(snapshotId) } }
     }
-    return { data: { snapshotId, windowId, area, output: frame.output, width: image.width, height: image.height, coordinates: 'stored-image-pixels' }, image }
+    const unchanged = cached?.fingerprint === frame.fingerprint && cached.digest === digest
+    return { data: { snapshotId, windowId, area, output: frame.output, width: image.width, height: image.height,
+      ...(live?.trackChanges ? { changedRegions: unchanged ? [] : changedRegions(image, sample.changeMask) } : {}),
+      ...(frame.region ? { region: { ...frame.region } } : {}), coordinates: 'stored-image-pixels' }, image }
+  }
+
+  private async checkedSample(frame: Frame, signal: AbortSignal, hint?: CaptureHint) {
+    signal.throwIfAborted()
+    const sample: LiveSample = hint && this.desktop.captureLive
+      ? await this.desktop.captureLive(frame, signal, hint)
+      : { kind: 'png', data: await this.desktop.capture(frame, signal, hint) }
+    const beforeState = performance.now()
+    if (frameFor(await this.state(signal), frame.window.id, frame.area, frame.region).fingerprint !== frame.fingerprint) {
+      throw new Error('Window changed during capture; capture again')
+    }
+    if (sample.kind === 'png' && sample.data.byteLength > this.config.maxImageBytes) throw new Error('Screenshot exceeds maxImageBytes')
+    return { sample, verifyMs: performance.now() - beforeState }
   }
 
   /** Capture raw PNG bytes for the official CUA native protocol. */
-  async nativeCapture(windowId: number, signal: AbortSignal, area: 'window' | 'output' = 'window', observed?: DesktopState,
-    hint?: CaptureHint) {
+  async nativeCapture(windowId: number, signal: AbortSignal, area: Frame['area'] = 'window', observed?: DesktopState) {
     signal.throwIfAborted()
     const frame = frameFor(observed ?? await this.state(signal), windowId, area)
-    const data = await this.desktop.capture(frame, signal, hint)
-    if (frameFor(await this.state(signal), windowId, area).fingerprint !== frame.fingerprint) {
-      throw new Error('Window changed during capture; capture again')
-    }
-    if (data.byteLength > this.config.maxImageBytes) throw new Error('Screenshot exceeds maxImageBytes')
-    return { data, frame }
+    const { sample } = await this.checkedSample(frame, signal)
+    if (sample.kind !== 'png') throw new Error('Missing native image')
+    return { data: sample.data, frame }
+  }
+
+  private async guardInput(frame: Frame, signal: AbortSignal) {
+    const { sample } = await this.checkedSample(frame, signal, this.desktop.captureLive ? { live: true, guard: true } : undefined)
+    signal.throwIfAborted()
+    if (sample.kind !== 'guard' && sample.kind !== 'png') throw new Error('Missing input observation')
   }
 
   /** CUA has already mapped the model image to window units. Its internal
@@ -146,8 +219,8 @@ export class DesktopBackend {
   async captureForInput(windowId: number, owner: object, signal: AbortSignal, observed: DesktopState) {
     this.writable()
     await this.desktop.prepareCapture?.(windowId, 'window', owner, signal)
-    const { frame } = await this.nativeCapture(windowId, signal, 'window', observed)
-    signal.throwIfAborted()
+    const frame = frameFor(observed, windowId, 'window')
+    await this.guardInput(frame, signal)
     const { width, height } = frame
     const snapshotId = this.remember({ kind: 'image', owner, frame, image: { width, height }, expires: Date.now() + this.config.snapshotTtlMs })
     return { snapshotId, width, height }
@@ -160,10 +233,9 @@ export class DesktopBackend {
     const last = live.last
     if (!last) throw new Error('Missing batch reference frame')
     await this.desktop.prepareCapture?.(windowId, area, owner, signal, live.grantId)
-    const observed = await this.state(signal)
-    if (frameFor(observed, windowId, area).fingerprint !== last.fingerprint) throw new Error('Window changed during batch')
-    const { frame } = await this.nativeCapture(windowId, signal, area, observed)
-    signal.throwIfAborted()
+    const frame = frameFor(await this.state(signal), windowId, area, live.region)
+    if (frame.fingerprint !== last.fingerprint) throw new Error('Window changed during batch')
+    await this.guardInput(frame, signal)
     const { width, height } = last.image
     const snapshotId = this.remember({ kind: 'image', owner, frame, image: { width, height }, fresh,
       expires: Date.now() + this.config.snapshotTtlMs })
@@ -206,6 +278,15 @@ export class DesktopBackend {
       (targetKind === 'output' && this.desktop.name === 'generic' && this.config.allowOutputInput))
     if (!is_focused && !sharedOutput) throw new Error('Focus the target window and capture again before input')
     checkInput(action, snapshot.image, this.config.maxTextLength)
+    const preparation = action.kind === 'text' || action.kind === 'key' ? this.desktop.prepareKeyboard?.(action, signal) : undefined
+    const sendPrepared = preparation && await preparation
+    if (preparation) {
+      // Setting a keymap can outlive both focus and the original frame.
+      if (await this.current(id, owner, signal) !== snapshot || (snapshot.fresh && !snapshot.fresh())) {
+        throw new Error('Keyboard target expired during preparation')
+      }
+      signal.throwIfAborted()
+    }
     let point: { x: number; y: number } | undefined
     let target: { x: number; y: number } | undefined
     if ('x' in action) {
@@ -214,7 +295,8 @@ export class DesktopBackend {
     }
     this.writable()
     this.snapshots.clear() // Failed or partial input also invalidates earlier capabilities.
-    if (action.kind === 'text') await this.desktop.type(action.text, signal)
+    if (sendPrepared) await sendPrepared()
+    else if (action.kind === 'text') await this.desktop.type(action.text, signal)
     else if (action.kind === 'key') await this.desktop.key(action.key, action.modifiers, signal)
     else {
       await this.desktop.pointer({
@@ -236,6 +318,22 @@ export class DesktopBackend {
     const tree = Tree.parse(await this.desktop.tree({ ...this.accessibilityRequest(target), operation: 'tree' }, signal))
     const snapshotId = this.remember({ kind: 'tree', target, owner, expires: Date.now() + this.config.snapshotTtlMs, nodes: tree.nodes })
     return { snapshotId, windowId, ...tree }
+  }
+
+  assertElementWait() {
+    if (!this.config.accessibility) throw new Error('Accessibility is disabled')
+    if (this.independentAccessibility()) throw new Error('This desktop requires a separate accessibility target. Use niri_accessibility.')
+  }
+
+  /** A poll must not allocate a tree snapshot or evict a live input capability. */
+  async visibleElements(windowId: number, signal: AbortSignal) {
+    this.assertElementWait()
+    const target = await this.semanticTarget(windowId, signal)
+    const tree = Tree.parse(await this.desktop.tree({ ...this.accessibilityRequest(target), operation: 'tree', visibleOnly: true }, signal))
+    if (JSON.stringify(await this.semanticTarget(windowId, signal)) !== JSON.stringify(target)) {
+      throw new Error('Window changed while checking visible elements')
+    }
+    return tree
   }
 
   /** Run a supplementary AT-SPI operation for one official CUA window target.
@@ -311,7 +409,7 @@ export class DesktopBackend {
     if (!snapshot || snapshot.owner !== owner || snapshot.expires <= Date.now()) throw new Error('Unknown, expired, consumed, or foreign snapshotId; observe again')
     const changed = snapshot.kind === 'tree'
       ? JSON.stringify(await this.semanticTarget(snapshot.target.id, signal)) !== JSON.stringify(snapshot.target)
-      : frameFor(await this.state(signal), snapshot.frame.window.id, snapshot.frame.area).fingerprint !== snapshot.frame.fingerprint
+      : frameFor(await this.state(signal), snapshot.frame.window.id, snapshot.frame.area, snapshot.frame.region).fingerprint !== snapshot.frame.fingerprint
     if (changed) throw new Error('Focus, identity or window geometry changed; observe again')
     if (snapshot.expires <= Date.now()) throw new Error('Snapshot expired during validation; observe again')
     return snapshot

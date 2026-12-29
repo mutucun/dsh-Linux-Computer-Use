@@ -16,15 +16,28 @@ export interface PointerEvent {
 export interface CaptureHint {
   live?: boolean
   previous?: string
+  /** Always copy the frame before comparing. An idle reply is invalid. */
+  compare?: string
   damage?: boolean
+  guard?: true
+  trackChanges?: boolean
 }
 
 export interface CaptureMetadata {
+  changeMask?: number
   rawDigest?: string
   captureMs?: number
   encodeMs?: number
   bufferReused?: boolean
 }
+
+/** Only a completed copy can renew an observation. Idle does not carry an image. */
+export type LiveSample = CaptureMetadata & (
+  | { kind: 'png'; data: Buffer }
+  | { kind: 'unchanged'; rawDigest: string }
+  | { kind: 'idle' }
+  | { kind: 'guard' }
+)
 
 /** Everything the shared tool layer needs from a display server. */
 export interface Desktop {
@@ -33,7 +46,7 @@ export interface Desktop {
   /** Actual path used for a completed observation. */
   transport?(): { capture: string; inventory: string }
   /** Optional change hint for live refreshes. Never grants input or bypasses checks. */
-  watchChanges?(notify: () => void): () => void
+  watchChanges?(notify: () => void, windowId?: number): () => void
   /** Verify prerequisites once at startup; returns the capability record to publish. */
   initialize(signal: AbortSignal): Promise<unknown>
   /** A live refresh may only reuse the grant selected on its first capture. */
@@ -45,10 +58,15 @@ export interface Desktop {
   windowAction(request: WindowRequest, signal: AbortSignal): Promise<void>
   /** Capture exactly this frame and return PNG bytes. */
   capture(frame: Frame, signal: AbortSignal, hint?: CaptureHint): Promise<Buffer>
+  /** Private live-session path for backends with native change detection. */
+  captureLive?(frame: Frame, signal: AbortSignal, hint: CaptureHint): Promise<LiveSample>
   /** Optional metadata from the most recent native capture. */
   captureMeta?(): CaptureMetadata
   /** Move and press at an already-mapped logical point. */
   pointer(event: PointerEvent, frame: Frame, signal: AbortSignal): Promise<void>
+  /** Prepare without dispatching. The backend rechecks focus and read-only after setup. */
+  prepareKeyboard?(action: { kind: 'text'; text: string } | { kind: 'key'; key: string; modifiers: string[] },
+    signal: AbortSignal): Promise<(() => Promise<void>) | undefined> | undefined
   /** Type literal text into the focused surface. */
   type(text: string, signal: AbortSignal): Promise<void>
   /** Press one key with modifiers. */

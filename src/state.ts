@@ -24,9 +24,13 @@ export interface DesktopState {
   outputs: Record<string, z.infer<typeof Output>>
   notices?: string[]
 }
+export const Region = z.strictObject({ x: id, y: id, width: id.positive(), height: id.positive() })
+export type Region = z.infer<typeof Region>
+
 /** A visible client rectangle, in output-local logical pixels. */
 export interface Frame {
   area: 'window' | 'output'
+  region?: Region
   window: z.infer<typeof Window>
   output: string
   outputX: number
@@ -42,20 +46,28 @@ export interface Frame {
   fingerprint: string
 }
 
+/** Workspace membership can be unknown on protocol-only desktops. */
+export function windowVisibility(state: DesktopState, window: Frame['window']) {
+  const workspace = state.workspaces.find(item => item.id === window.workspace_id)
+  const name = window.output ?? workspace?.output
+  const output = name ? state.outputs[name]?.logical : undefined
+  const onCurrentSpace = workspace?.is_active ?? null
+  const isOnScreen = Boolean(output) && window.visible !== false && (window.workspace_id === null || onCurrentSpace === true)
+  return { name, output, isOnScreen, onCurrentSpace }
+}
+
 /** Resolve a visible window without focusing or scrolling the user's desktop.
  * @param state - parsed compositor state.
  * @param windowId - stable niri window id.
  * @param area - exact client rectangle when available, or the containing output.
  * @returns visible rectangle and a metadata fingerprint.
  */
-export function frameFor(state: DesktopState, windowId: number, area: 'window' | 'output' = 'window'): Frame {
+export function frameFor(state: DesktopState, windowId: number, area: 'window' | 'output' = 'window', crop?: Region): Frame {
   const window = state.windows.find(item => item.id === windowId)
   if (!window) throw new Error('Window no longer exists; observe again')
-  const workspace = state.workspaces.find(item => item.id === window.workspace_id)
-  const name = window.output ?? workspace?.output
-  const output = name ? state.outputs[name]?.logical : undefined
+  const { name, output, isOnScreen } = windowVisibility(state, window)
   const position = window.layout.tile_pos_in_workspace_view
-  if (!name || !output || window.visible === false || (window.workspace_id !== null && !workspace?.is_active)) throw new Error('Window is not visible; focus it with niri_window, then capture again')
+  if (!name || !output || !isOnScreen) throw new Error('Window is not visible; focus it with niri_window, then capture again')
   if (area === 'window' && !position) throw new Error('Window position is not available; explicitly request area: output, or use AT-SPI')
   const x = area === 'output' ? 0 : Math.ceil(position![0] + window.layout.window_offset_in_tile[0])
   const y = area === 'output' ? 0 : Math.ceil(position![1] + window.layout.window_offset_in_tile[1])
@@ -64,8 +76,14 @@ export function frameFor(state: DesktopState, windowId: number, area: 'window' |
   if (width <= 0 || height <= 0 || x < 0 || y < 0 || x + width > output.width || y + height > output.height) {
     throw new Error('Window is partly off-screen; focus or resize it before capture')
   }
+  const region = crop === undefined ? undefined : Region.parse(crop)
+  if (region && (region.x > width - region.width || region.y > height - region.height)) {
+    throw new Error('Capture region exceeds the selected area')
+  }
   return { area, window, output: name, outputX: output.x, outputY: output.y, outputWidth: output.width, outputHeight: output.height,
-    transform: output.transform, scale: output.scale, x, y, width, height, fingerprint: createHash('sha256').update(JSON.stringify({ window, output, name })).digest('hex') }
+    transform: output.transform, scale: output.scale, ...(region ? { region } : {}),
+    x: x + (region?.x ?? 0), y: y + (region?.y ?? 0), width: region?.width ?? width, height: region?.height ?? height,
+    fingerprint: createHash('sha256').update(JSON.stringify({ window, output, name, area, region })).digest('hex') }
 }
 
 export function checkPoint(image: { width: number; height: number }, x: number, y: number) {

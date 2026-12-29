@@ -55,6 +55,18 @@ it('registers six ordinary tools on stock Harness, captures durable images and s
   expect(fixture.ctx.tools.schemas()).toEqual([])
 })
 
+it('registers a separate read-only wait tool only when requested and validates selectors', async () => {
+  const f = await setup({ sessionWaitTool: true })
+  await f.provider.await()
+  expect((await f.ctx.systemPrompt.assemble()).tools).toHaveLength(11)
+  const condition = { kind: 'windowVisible', appId: 'fixture', timeoutMs: 3000 }
+  expect((await f.successful('computer_session_wait', { condition })).value).toMatchObject({ data: { wait: { matched: true, windowId: 7 } } })
+  expect((await f.call('computer_session_wait', { condition: { kind: 'windowVisible' } })).isError).toBe(true)
+  expect((await f.call('computer_session_wait', { condition: { kind: 'stable' } })).isError).toBe(true)
+  await f.provider.dispose()
+  expect(f.ctx.tools.schemas()).toEqual([])
+})
+
 it('rejects stale focus, coordinates, wrong token kinds and token reuse before input', async () => {
   const f = await setup({ readOnly: false }); await f.provider.await()
   const id = await f.snapshot()

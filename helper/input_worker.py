@@ -6,6 +6,7 @@ import sys
 
 import desktop
 import foreign
+from dsh_keyboard import Keyboard, Unavailable
 
 
 class Identity(Exception):
@@ -36,6 +37,14 @@ def bind_pointer(connection, wayland, owner):
     return dispatch
 
 
+def prepare_keyboard(keyboard, request, owner):
+    try:
+        return keyboard.prepare(request, owner)
+    except Unavailable:
+        # Preparation never sends keys. Only this explicit outcome permits fallback.
+        return None
+
+
 def serve(reader, writer):
     def reply(message):
         writer.write(json.dumps(message).encode() + b'\n')
@@ -44,6 +53,7 @@ def serve(reader, writer):
     # The parent must recognize this protocol before it sends any operation.
     reply({'ready': 1})
     owner = dispatch = None
+    keyboard = pending = None
     sequence = 0
     with ExitStack() as stack:
         while line := reader.readline(8193):
@@ -54,7 +64,7 @@ def serve(reader, writer):
                 request = json.loads(line)
                 if not isinstance(request, dict) or type(request.get('id')) is not int or request['id'] != sequence:
                     raise ValueError
-                if request.get('operation') not in ('check', 'pointer'):
+                if request.get('operation') not in ('check', 'pointer', 'prepare_keyboard', 'keyboard'):
                     raise ValueError
                 try:
                     current = desktop.same_compositor()
@@ -63,8 +73,20 @@ def serve(reader, writer):
                 if owner is not None and current != owner:
                     raise Identity
                 owner = current
+                prepared, pending = pending, None
                 if request['operation'] == 'check':
                     result = {'matched': True}
+                elif request['operation'] == 'prepare_keyboard':
+                    if keyboard is None:
+                        keyboard = Keyboard(stack, Identity)
+                    pending = prepare_keyboard(keyboard, request, owner)
+                    result = {'prepared': pending is not None}
+                elif request['operation'] == 'keyboard':
+                    if (prepared is None or type(request.get('preparedId')) is not int or
+                            request['preparedId'] != sequence - 1):
+                        raise ValueError('Stale keyboard preparation')
+                    prepared()
+                    result = {'dispatched': True}
                 else:
                     if dispatch is None:
                         dispatch = bind_pointer(*stack.enter_context(foreign.wayland_connection()), owner)
@@ -76,6 +98,7 @@ def serve(reader, writer):
                 reply({'error': 'failed'})
                 return
             reply(dict(result, id=sequence))
+            del prepared, request, line
 
 
 if __name__ == '__main__':

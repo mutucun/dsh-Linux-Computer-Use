@@ -5,11 +5,11 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import type { Commands } from '../commands.ts'
 import type { Config } from '../config.ts'
-import type { Helper } from '../helper.ts'
-import type { CaptureHint, CaptureMetadata, Desktop, PointerEvent } from '../desktop.ts'
+import { countTransport, type Helper } from '../helper.ts'
+import type { CaptureHint, CaptureMetadata, Desktop, LiveSample, PointerEvent } from '../desktop.ts'
 import type { DesktopState, Frame } from '../state.ts'
 import type { WindowLayer, WindowRequest } from '../windows.ts'
-import { CaptureUnavailable, type CaptureResult, type ScreencopyWorker } from './screencopy.ts'
+import { CaptureUnavailable, type ScreencopyWorker } from './screencopy.ts'
 
 type Worker = Pick<ScreencopyWorker, 'capture' | 'close'>
 
@@ -17,6 +17,7 @@ const Probe = z.object({
   protocols: z.record(z.string(), z.number().int()),
   outputs: z.array(z.string()),
   accessibility: z.boolean(),
+  inputWorker: z.boolean().optional(),
 })
 
 /** Capture and input need the wlroots protocols; the window layer supplies inventory. */
@@ -28,8 +29,10 @@ export class WaylandDesktop implements Desktop {
   private closing = Promise.resolve()
   private retryAt = 0
   private lastCapture = 'none'
-  private lastPng?: { rawDigest?: string; data: Buffer }
+  private lastPng?: { rawDigest: string; fingerprint: string; data: Buffer }
+  private baseline?: { rawDigest: string; fingerprint: string; idle: number }
   private lastMeta: CaptureMetadata = {}
+  private persistentKeyboard = false
   constructor(
     private readonly commands: Commands,
     private readonly config: Config,
@@ -43,6 +46,8 @@ export class WaylandDesktop implements Desktop {
   async initialize(signal: AbortSignal) {
     const capabilities = Probe.parse(await this.helper({ operation: 'probe', accessibility: this.config.accessibility }, signal))
     const p = this.protocols = capabilities.protocols
+    this.persistentKeyboard = this.config.waylandKeyboard === 'persistent' && this.config.wtypeCommand === 'wtype' &&
+      capabilities.inputWorker === true && !!p.zwp_virtual_keyboard_manager_v1
     await this.windows.initialize(signal)
     return { ...capabilities, desktop: 'wayland', compositor: this.name,
       capture: !!p.zwlr_screencopy_manager_v1, pointer: (p.zwlr_virtual_pointer_manager_v1 ?? 0) >= 2,
@@ -59,12 +64,14 @@ export class WaylandDesktop implements Desktop {
 
   captureMeta(): CaptureMetadata { return this.lastMeta }
 
-  watchChanges(notify: () => void): () => void {
-    return this.windows.watchChanges?.(notify) ?? (() => {})
+  watchChanges(notify: () => void, windowId?: number): () => void {
+    return this.windows.watchChanges?.(notify, windowId) ?? (() => {})
   }
 
   private release() {
     clearTimeout(this.idle)
+    delete this.lastPng
+    delete this.baseline
     if (this.worker) {
       this.closing = this.worker.close()
       delete this.worker
@@ -83,6 +90,27 @@ export class WaylandDesktop implements Desktop {
   }
 
   async capture(frame: Frame, signal: AbortSignal, hint?: CaptureHint): Promise<Buffer> {
+    if (hint?.guard) throw new Error('A batch guard cannot supply an image')
+    // The byte-oriented API always returns a complete PNG. Live sessions instead
+    // hold their own immutable attachment and never use this compatibility cache.
+    let sample = await this.sample(frame, signal, hint)
+    if (sample.kind === 'idle') sample = await this.sample(frame, signal, { live: true,
+      ...(hint?.previous ? { previous: hint.previous } : {}) })
+    if (sample.kind === 'unchanged') {
+      if (this.lastPng?.rawDigest === sample.rawDigest && this.lastPng.fingerprint === frame.fingerprint) return this.lastPng.data
+      sample = await this.sample(frame, signal, { live: true })
+    }
+    if (sample.kind !== 'png') throw new Error('Wayland capture returned no PNG')
+    if (sample.rawDigest) this.lastPng = { rawDigest: sample.rawDigest, fingerprint: frame.fingerprint, data: sample.data }
+    return sample.data
+  }
+
+  captureLive(frame: Frame, signal: AbortSignal, hint: CaptureHint): Promise<LiveSample> {
+    return this.sample(frame, signal, hint)
+  }
+
+  private async sample(frame: Frame, signal: AbortSignal, hint?: CaptureHint): Promise<LiveSample> {
+    this.lastMeta = {}
     if (!this.protocols.zwlr_screencopy_manager_v1) throw new Error('No zwlr_screencopy_manager_v1. Select compositor: portal for ScreenCast.')
     const mode = this.config.waylandCapture
     // Both layouts preserve the buffer axes. The encoder corrects the row order.
@@ -98,59 +126,65 @@ export class WaylandDesktop implements Desktop {
       signal.throwIfAborted()
       try {
         const worker = this.worker ??= this.connect()
-        const run = async (requestHint?: CaptureHint): Promise<CaptureResult> => {
-          let result = await worker.capture(frame, signal, requestHint)
-          if (result.idle) {
-            result = await worker.capture(frame, signal, { live: true,
-              ...(requestHint?.previous ? { previous: requestHint.previous } : {}) })
-          }
-          const setMeta = (value: CaptureResult) => {
-            this.lastMeta = {
-              ...(value.rawDigest ? { rawDigest: value.rawDigest } : {}),
-              ...(value.captureMs !== undefined ? { captureMs: value.captureMs } : {}),
-              ...(value.encodeMs !== undefined ? { encodeMs: value.encodeMs } : {}),
-              ...(value.bufferReused !== undefined ? { bufferReused: value.bufferReused } : {}),
-            }
-          }
-          if (result.unchanged) {
-            if (this.lastPng && result.rawDigest && this.lastPng.rawDigest === result.rawDigest) {
-              setMeta(result)
-              return { ...result, png: this.lastPng.data }
-            }
-            if (requestHint?.live) result = await worker.capture(frame, signal, { live: true })
-          }
-          if (!result.png) throw new Error('Wayland capture returned no PNG')
-          if (result.rawDigest) this.lastPng = { rawDigest: result.rawDigest, data: result.png }
-          setMeta(result)
-          return result
+        // Damage tracking belongs to the manager, not a window or an Agent.
+        // A different region may still compare bytes after a regular copy.
+        const baseline = this.baseline
+        if (hint?.damage && (!baseline || baseline.fingerprint !== frame.fingerprint ||
+            baseline.rawDigest !== hint.previous || baseline.idle >= 3)) {
+          hint = { ...hint }
+          delete hint.damage
         }
-        const result = await run(hint)
+        countTransport('screencopyRequests')
+        const { png, idle, unchanged, guard, ...meta } = await worker.capture(frame, signal, hint)
         signal.throwIfAborted()
+        let sample: LiveSample
+        if (guard) {
+          if (!hint?.guard || png || idle || unchanged || meta.rawDigest) throw new Error('Invalid Wayland guard')
+          delete this.baseline
+          sample = { kind: 'guard', ...meta }
+        } else if (idle && baseline && hint?.damage && !png && !unchanged && !meta.rawDigest) {
+          baseline.idle++
+          sample = { kind: 'idle', ...meta }
+        } else {
+          if (unchanged && !idle && !png && meta.rawDigest && meta.rawDigest === (hint?.compare ?? hint?.previous)) {
+            sample = { kind: 'unchanged', ...meta, rawDigest: meta.rawDigest }
+          } else if (png && !idle && !unchanged) sample = { kind: 'png', data: png, ...meta }
+          else throw new Error('Invalid Wayland capture result')
+          if (meta.rawDigest) this.baseline = { rawDigest: meta.rawDigest, fingerprint: frame.fingerprint, idle: 0 }
+          else delete this.baseline
+        }
+        if (meta.bufferReused) countTransport('bufferReuses')
+        if (guard || unchanged) countTransport('skippedEncodes')
+        if (idle) countTransport('idleProbes')
+        this.lastMeta = meta
         this.lastCapture = 'screencopy'
         this.idle = setTimeout(() => {
           // Keep the rejected close for the next capture/disposal to report.
           void this.release().catch(() => { this.retryAt = Date.now() + 30_000 })
         }, 30_000)
         this.idle.unref()
-        return result.png!
+        return sample
       } catch (error) {
         await this.release()
         signal.throwIfAborted()
         if (mode !== 'auto' || !(error instanceof CaptureUnavailable)) throw error
+        countTransport('fallbackCount')
         this.retryAt = Date.now() + 30_000
       }
     }
+    delete this.baseline
+    delete this.lastPng
     const root = await mkdtemp(join(tmpdir(), 'dsh-niri-capture-'))
     try {
       const path = join(root, 'window.png')
       await this.helper({ operation: 'check' }, signal)
-      const extent = frame.area === 'output' ? ['-o', frame.output]
+      const extent = frame.area === 'output' && !frame.region ? ['-o', frame.output]
         : ['-g', `${frame.outputX + frame.x},${frame.outputY + frame.y} ${frame.width}x${frame.height}`]
       await this.commands.run([this.config.grimCommand, '-s', '1', ...extent, path], signal)
       if ((await stat(path)).size > this.config.maxImageBytes) throw new Error('Screenshot exceeds maxImageBytes')
       const bytes = await readFile(path, { signal })
       this.lastCapture = 'grim'
-      return bytes
+      return { kind: 'png', data: bytes }
     } finally {
       await rm(root, { recursive: true, force: true })
     }
@@ -165,10 +199,35 @@ export class WaylandDesktop implements Desktop {
     }, signal)
   }
 
+  prepareKeyboard(action: { kind: 'text'; text: string } | { kind: 'key'; key: string; modifiers: string[] }, signal: AbortSignal) {
+    if (!this.persistentKeyboard || (action.kind === 'text' && !/^[ -~]{1,256}$/u.test(action.text))) return undefined
+    return this.prepareKeys(action, signal)
+  }
+
+  private async prepareKeys(action: object, signal: AbortSignal) {
+    if (this.config.readOnly.get()) throw new Error('Desktop is read-only')
+    const reply = await this.helper({ ...action, operation: 'prepare_keyboard', settleMs: this.config.keyboardSettleMs }, signal)
+    signal.throwIfAborted()
+    if (this.config.readOnly.get()) throw new Error('Desktop is read-only')
+    if (z.strictObject({ prepared: z.literal(false), id: z.number().int().positive().optional() }).safeParse(reply).success) {
+      countTransport('fallbackCount')
+      return undefined
+    }
+    const { id } = z.strictObject({ prepared: z.literal(true), id: z.number().int().positive() }).parse(reply)
+    return async () => {
+      signal.throwIfAborted()
+      if (this.config.readOnly.get()) throw new Error('Desktop is read-only')
+      const ack = await this.helper({ operation: 'keyboard', preparedId: id }, signal)
+      z.object({ dispatched: z.literal(true) }).parse(ack)
+      countTransport('keyboardDispatches')
+    }
+  }
+
   async type(text: string, signal: AbortSignal): Promise<void> {
     await this.checkKeyboard(signal)
     // The compositor applies a new virtual keyboard's keymap asynchronously; without this
     // pause the first key event is routinely dropped (measured 3/5 on sway 1.12).
+    countTransport('wtypeStarts')
     await this.commands.run([this.config.wtypeCommand, '-s', String(this.config.keyboardSettleMs), '-'], signal, text)
   }
 
@@ -188,6 +247,7 @@ export class WaylandDesktop implements Desktop {
 
   async key(key: string, modifiers: string[], signal: AbortSignal): Promise<void> {
     await this.checkKeyboard(signal)
+    countTransport('wtypeStarts')
     await this.commands.run([this.config.wtypeCommand, '-s', String(this.config.keyboardSettleMs),
       ...modifiers.flatMap(modifier => ['-M', modifier]), '-k', key,
       ...[...modifiers].reverse().flatMap(modifier => ['-m', modifier])], signal)

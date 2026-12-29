@@ -118,11 +118,19 @@ def _connected(session):
 
 
 @contextmanager
-def wayland_connection():
+def wayland_connection(extra_protocols=None):
     """Own an isolated object table and one explicitly drained display connection."""
     import wayland
     from wayland.proxy import Proxy
     from wayland.state import WaylandState
+
+    scope = vars(wayland)
+    if extra_protocols:
+        # Use a private scope for protocol extensions missing from python-wayland.
+        from wayland.baseobject import WaylandObject
+        scope = scope.copy()
+        for name in extra_protocols:
+            scope[name] = type(name, (WaylandObject, Proxy.DynamicObject), {})
 
     # python-wayland 1.0.0 raises NotImplementedError for typed new_id events.
     # Keep a private object table and dispatch each event before decoding the
@@ -146,8 +154,8 @@ def wayland_connection():
 
         def new_object(self, prototype, **_):
             name = prototype.__name__
-            spec = self._proxy._get_class_details(name)
-            return prototype(pyw_name=name, pyw_scope=vars(wayland), pyw_state=self,
+            spec = (extra_protocols or {}).get(name) or self._proxy._get_class_details(name)
+            return prototype(pyw_name=name, pyw_scope=scope, pyw_state=self,
                              pyw_requests=spec["requests"], pyw_events=spec["events"])
 
     connection = Connection(Proxy())

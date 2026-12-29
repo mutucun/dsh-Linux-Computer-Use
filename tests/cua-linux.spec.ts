@@ -148,6 +148,40 @@ it('exposes accessibility element ids and maps invoke/performAction to the backe
   channel.close()
 })
 
+it('reports inactive workspaces consistently and selects the focused visible window in either order', async () => {
+  const { backend } = fakeBackend()
+  const state = await backend.state()
+  state.workspaces.push({ ...state.workspaces[0], id: 2, is_active: false })
+  const current = state.windows[0]
+  const hidden = { ...current, id: 8, is_focused: false, workspace_id: 2 }
+  const other = { ...current, id: 9, is_focused: false }
+  const capture = vi.spyOn(backend, 'captureForInput')
+  const channel = createLinuxCuaChannel({ backend, config: {} as Config })
+  const params = { appHandle: current.app_id }
+  try {
+    for (const windows of [[hidden, other, current], [current, other, hidden]]) {
+      state.windows = windows
+      const list = WindowsResult.parse((await reply(channel, { method: 'listWindows', params })).result)
+      const summary = StateResult.parse((await reply(channel, { method: 'getState', params })).result)
+      expect(list.find(w => w.windowId === 'linux-window:8')).toMatchObject({ isOnScreen: false, onCurrentSpace: false })
+      expect(summary.windows).toEqual(list)
+      expect((await reply(channel, { method: 'typeText', params: { ...params, text: 'fixture' } })).result.dispatched).toBe(true)
+      expect(capture.mock.calls.at(-1)?.[0]).toBe(7)
+    }
+    current.is_focused = false
+    const ambiguous = await reply(channel, { method: 'pressKey', params: { ...params, key: 'Return' } })
+    expect(ambiguous.error.message).toContain('windowId')
+    expect(capture).toHaveBeenCalledTimes(2)
+    const explicit = await reply(channel, { method: 'show', params: { ...params, windowId: 'linux-window:8' } })
+    expect(explicit.result.windowId).toBe('linux-window:8')
+    other.visible = false
+    const only = await reply(channel, { method: 'activate', params })
+    expect(only.result.windowId).toBe('linux-window:7')
+    const wrong = await reply(channel, { method: 'getState', params: { appHandle: 'other.app', windowId: 'linux-window:7' } })
+    expect(wrong.error.message).toContain('Window not found')
+  } finally { channel.close(); await channel.waitForClose(); await backend.queue.dispose() }
+})
+
 it('converts relative coordinates and official modifier names for Linux input', async () => {
   const { backend, calls } = fakeBackend()
   const channel = createLinuxCuaChannel({ backend, config: { accessibility: true } as any })

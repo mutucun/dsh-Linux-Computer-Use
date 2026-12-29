@@ -83,12 +83,29 @@ def pipewire_source(fd, node, serial):
     return source
 
 
-def write_png(sample, path, limit):
+def crop_filter(sample, region, logical):
+    if not isinstance(region, dict) or set(region) != {'x', 'y', 'width', 'height'} or any(type(v) is not int for v in region.values()):
+        raise ValueError('Invalid portal crop')
+    x, y, w, h = (region[k] for k in ('x', 'y', 'width', 'height'))
+    lw, lh = logical
+    if min(x, y) < 0 or min(w, h, lw, lh) < 1 or x + w > lw or y + h > lh:
+        raise ValueError('Portal crop exceeds the selected monitor')
+    caps = sample.get_caps().get_structure(0)
+    pw, ph = caps.get_value('width'), caps.get_value('height')
+    # Round the edges inward so no outside pixel is returned at fractional scale.
+    left, top = (x*pw + lw-1)//lw, (y*ph + lh-1)//lh
+    right, bottom = pw - (x+w)*pw//lw, ph - (y+h)*ph//lh
+    if left+right >= pw or top+bottom >= ph:
+        raise ValueError('Portal crop is smaller than one stream pixel')
+    return f'video/x-raw,format=RGB ! videocrop left={left} right={right} top={top} bottom={bottom} ! '
+
+
+def write_png(sample, path, limit, crop=''):
     from gi.repository import Gst
     if not isinstance(path, str) or not os.path.isabs(path) or type(limit) is not int or limit <= 0:
         raise ValueError('Expected an absolute capture path and positive maxBytes')
     # Encode only the requested frame, not a full-rate stream of PNG files.
-    encoder = Gst.parse_launch('appsrc name=input ! videoconvert ! pngenc compression-level=1 '
+    encoder = Gst.parse_launch('appsrc name=input ! videoconvert ! ' + crop + 'pngenc compression-level=1 '
                                '! appsink name=output sync=false')
     try:
         encoder.set_state(Gst.State.PLAYING)
@@ -439,7 +456,9 @@ class Portal:
         if not self.active():
             raise RuntimeError('No active portal session')
         if operation == 'capture':
-            write_png(self.sink.get_property('last-sample'), request['path'], request['maxBytes'])
+            sample = self.sink.get_property('last-sample')
+            crop = crop_filter(sample, request['region'], (self.width, self.height)) if 'region' in request else ''
+            write_png(sample, request['path'], request['maxBytes'], crop)
             self.check()
             return dict(captured=True)
         if operation in ('pointer', 'key', 'type'):

@@ -42,6 +42,152 @@ function fixture(options: Partial<Config> = {}) {
   return { backend, live: backend.live, desktop, output, capture, saveImage, type, owner: {}, signal: new AbortController().signal }
 }
 
+it('waits for a visible window outside the desktop queue and respects the allowed application list', async () => {
+  vi.useFakeTimers()
+  const { backend, desktop, signal, owner, capture } = fixture({ sessionWaitTool: true, allowedAppIds: ['fixture'] })
+  const wait = createTools(backend).find(t => t.name === 'computer_session_wait')!
+  const state = await desktop.state(signal)
+  state.windows[0]!.visible = false
+  desktop.state = async () => state
+  const run = (appId: string) => wait.execute({ condition: { kind: 'windowVisible', appId, timeoutMs: 250, intervalMs: 100 } }, { agent: owner, signal } as any)
+  try {
+    const waiting = run('fixture')
+    await vi.advanceTimersByTimeAsync(50)
+    expect(backend.queue.busy).toBe(false)
+    await backend.queue.run(signal, async () => { state.windows[0]!.visible = true })
+    await vi.advanceTimersByTimeAsync(50)
+    await expect(waiting).resolves.toMatchObject({ data: { wait: { matched: true, attempts: 2, windowId: 7 } } })
+    state.windows[0]!.app_id = 'outside'
+    const missing = run('outside')
+    await vi.advanceTimersByTimeAsync(250)
+    await expect(missing).resolves.toMatchObject({ data: { wait: { matched: false, timedOut: true } } })
+    expect(capture).not.toHaveBeenCalled()
+  } finally { await backend.dispose() }
+})
+
+it('waits for consecutive stable observations and cancels on session stop', async () => {
+  vi.useFakeTimers()
+  const { backend, live, owner, signal, capture } = fixture({ snapshotTtlMs: 30000 })
+  const frame = createTools(backend).find(t => t.name === 'computer_session_frame')!
+  try {
+    const { data } = await live.start(7, 'window', owner, signal)
+    const args = { sessionId: data.sessionId, waitFor: { kind: 'stable', stableMs: 200, intervalMs: 100, timeoutMs: 800 } }
+    const pending = frame.execute(args, { agent: owner, signal } as any)
+    await vi.advanceTimersByTimeAsync(50)
+    capture.mockResolvedValue(Buffer.from('later'))
+    await vi.advanceTimersByTimeAsync(250)
+    await expect(pending).resolves.toMatchObject({ data: { wait: { matched: true, attempts: 4, elapsedMs: 300 } } })
+    await expect(frame.execute(args, { agent: {}, signal } as any)).rejects.toThrow('foreign')
+    const stopped = expect(frame.execute(args, { agent: owner, signal } as any)).rejects.toThrow(/stopped|abort/i)
+    await vi.advanceTimersByTimeAsync(20)
+    await live.stop(data.sessionId, owner)
+    await stopped
+    expect(backend.queue.busy).toBe(false)
+  } finally { await backend.dispose() }
+})
+
+it('checks a visible element after dispatch and never replays on an unmet expectation', async () => {
+  vi.useFakeTimers()
+  const { backend, desktop, live, owner, signal, type } = fixture({ accessibility: true, maxSnapshots: 1 })
+  const tree = vi.fn(async () => ({ nodes: [{ path: [1], name: 'Ready', role: 'dialog', actions: [] }], truncated: false }))
+  desktop.tree = tree
+  const tool = createTools(backend).find(t => t.name === 'computer_session_action')!
+  const action = [{ kind: 'text', text: 'once' }]
+  try {
+    const { data } = await live.start(7, 'window', owner, signal)
+    const run = (frameId: string, condition: object) => tool.execute({ sessionId: data.sessionId, frameId,
+      actions: action, expect: condition }, { agent: owner, signal } as any) as Promise<any>
+    const matched = await run(data.frameId, { kind: 'elementVisible', name: 'Ready', role: 'dialog' })
+    expect(matched.data.verification).toMatchObject({ matched: true, attempts: 1 })
+    expect(tree).toHaveBeenCalledWith(expect.objectContaining({ visibleOnly: true, pid: 42 }), expect.anything())
+    const pending = run(matched.data.frameId, { kind: 'changed', timeoutMs: 300, intervalMs: 100 })
+    await vi.advanceTimersByTimeAsync(300)
+    const timedOut = await pending
+    expect(timedOut.data.verification).toMatchObject({ matched: false, timedOut: true })
+    expect(timedOut.data.results).toEqual([{ kind: 'text', dispatched: true }])
+    expect(type).toHaveBeenCalledTimes(2)
+    await expect(run(matched.data.frameId, { kind: 'changed' })).rejects.toThrow('expired')
+    await expect(run(timedOut.data.frameId, { kind: 'elementVisible' })).rejects.toThrow()
+    expect(type).toHaveBeenCalledTimes(2)
+  } finally { await backend.dispose() }
+})
+
+it('keeps crops in logical units and maps scaled live input to the cropped origin for every step', async () => {
+  const { backend, desktop, owner, signal, capture, saveImage } = fixture()
+  const state = await desktop.state(signal)
+  state.windows[0]!.layout.tile_pos_in_workspace_view = [40, 30]
+  state.windows[0]!.layout.window_size = [600, 400]
+  desktop.state = async () => state
+  desktop.pointer = vi.fn(async () => {})
+  saveImage.mockImplementation(async () => ({ attachmentId: 'small', bytes: 10, mediaType: 'image/png', width: 100, height: 50 }))
+  const invoke = (name: string, args: object) => createTools(backend).find(tool => tool.name === name)!
+    .execute(args, { agent: owner, signal } as any) as Promise<any>
+  const region = { x: 100, y: 75, width: 200, height: 100 }
+  try {
+    const args = { windowId: 7, area: 'window', region }
+    const still = await invoke('niri_capture', args)
+    expect(still.data).toMatchObject({ region, area: 'window', width: 100, height: 50 })
+    const { data } = await invoke('computer_session_start', args)
+    expect(data.region).toEqual(region)
+    const moved = await invoke('computer_session_action', { sessionId: data.sessionId, frameId: data.frameId,
+      actions: [{ kind: 'move', x: 25, y: 10 }, { kind: 'click', x: 50, y: 25 }] })
+    expect(moved.data.region).toEqual(region)
+    expect(desktop.pointer).toHaveBeenNthCalledWith(1, expect.objectContaining({ point: { x: 190, y: 125 } }), expect.anything(), expect.any(AbortSignal))
+    expect(desktop.pointer).toHaveBeenNthCalledWith(2, expect.objectContaining({ point: { x: 240, y: 155 } }), expect.anything(), expect.any(AbortSignal))
+    expect(capture).toHaveBeenCalledTimes(4)
+    for (const args of capture.mock.calls as unknown[][]) expect(args[0]).toMatchObject({ x: 140, y: 105, width: 200, height: 100 })
+    state.windows[0]!.layout.window_size = [250, 250]
+    await expect(invoke('computer_session_frame', { sessionId: data.sessionId, refresh: true })).rejects.toThrow(/region/i)
+    expect(capture).toHaveBeenCalledTimes(4)
+  } finally { await backend.dispose() }
+})
+
+it.each([{ x: -1 }, { width: 0 }, { height: 1.5 }, { x: 799 }, { width: Number.MAX_SAFE_INTEGER }])(
+  'fails before capture for invalid crop geometry (%#)', async part => {
+    const { backend, capture, signal, owner } = fixture()
+    const tool = createTools(backend).find(item => item.name === 'niri_capture')!
+    try {
+      await expect(tool.execute({ windowId: 7, region: { x: 10, y: 10, width: 20, height: 20, ...part } },
+        { agent: owner, signal } as any)).rejects.toThrow()
+      expect(capture).not.toHaveBeenCalled()
+    } finally { await backend.dispose() }
+  })
+
+it('treats immediate changes as verification and does not issue a redundant copy', async () => {
+  const { backend, live, signal, owner, capture, type } = fixture()
+  const tool = createTools(backend).find(t => t.name === 'computer_session_action')!
+  try {
+    const { data } = await live.start(7, 'window', owner, signal)
+    capture.mockResolvedValue(Buffer.from('changed'))
+    const result = await tool.execute({ sessionId: data.sessionId, frameId: data.frameId,
+      actions: [{ kind: 'text', text: 'once' }], expect: { kind: 'changed' } }, { agent: owner, signal } as any)
+    expect(result).toMatchObject({ data: { verification: { matched: true }, results: [{ dispatched: true }] } })
+    expect(capture).toHaveBeenCalledTimes(2)
+    expect(type).toHaveBeenCalledOnce()
+  } finally { await backend.dispose() }
+})
+
+it('reports an interrupted verification without sending twice, and rejects unsupported checks before input', async () => {
+  vi.useFakeTimers()
+  const { backend, owner, live, signal, type } = fixture({ accessibility: false })
+  const tool = createTools(backend).find(t => t.name === 'computer_session_action')!
+  const controller = new AbortController()
+  try {
+    const { data } = await live.start(7, 'window', owner, signal)
+    const request = { sessionId: data.sessionId, frameId: data.frameId, actions: [{ kind: 'text', text: 'once' }] }
+    await expect(tool.execute({ ...request, expect: { kind: 'elementVisible', name: 'button' } },
+      { agent: owner, signal } as any)).rejects.toThrow('disabled')
+    expect(type).not.toHaveBeenCalled()
+    const check = expect(tool.execute({ ...request, expect: { kind: 'changed' } }, { agent: owner, signal: controller.signal } as any))
+      .rejects.toThrow(/1 actions acknowledged.*do not replay/)
+    await vi.advanceTimersByTimeAsync(20)
+    controller.abort()
+    await check
+    expect(type).toHaveBeenCalledOnce()
+    await expect(tool.execute(request, { agent: owner, signal } as any)).rejects.toThrow('expired')
+  } finally { await backend.dispose() }
+})
+
 it('reuses the stored attachment only for identical captures within one live session', async () => {
   vi.useFakeTimers()
   const { backend, live, capture, saveImage, owner, signal } = fixture()
@@ -175,6 +321,30 @@ it.each(['dispatch', 'refresh'] as const)('reports acknowledged inputs on %s fai
   } finally { await backend.dispose() }
 })
 
+it('reports total and last-frame times and keeps failed batch timing local', async () => {
+  vi.useFakeTimers()
+  const { backend, live, owner, signal, type, capture } = fixture({ snapshotTtlMs: 30_000 })
+  const action = createTools(backend).find(t => t.name === 'computer_session_action')!
+  try {
+    const { data } = await live.start(7, 'window', owner, signal)
+    const other = await live.start(7, 'window', {}, signal)
+    type.mockImplementation(async () => { vi.advanceTimersByTime(7) })
+    capture.mockImplementation(async () => { vi.advanceTimersByTime(11); return Buffer.from('same image') })
+    const args = { sessionId: data.sessionId, frameId: data.frameId, includeStats: true,
+      actions: [{ kind: 'text' as const, text: 'one' }, { kind: 'text' as const, text: 'two' }] }
+    const pending = action.execute(args, { agent: owner, signal } as any)
+    vi.advanceTimersByTime(5)
+    const result = await pending as any
+    expect(result.data.stats).toMatchObject({ batchMs: 36, batchDispatchMs: 14, batchRefreshMs: 22,
+      batchQueueMs: 5, batchSize: 2, batchDispatched: 2, batchStatus: 'completed', lastCaptureMs: 11 })
+    expect(() => live.stats(other.data.sessionId, owner)).toThrow('foreign')
+    type.mockImplementationOnce(async () => { vi.advanceTimersByTime(9); throw new Error('interrupted') })
+    await expect(live.action(data.sessionId, result.data.frameId, args.actions, owner, signal)).rejects.toThrow('interrupted')
+    expect(live.stats(data.sessionId, owner)).toMatchObject({ batchMs: 9, batchDispatchMs: 9, batchRefreshMs: 0,
+      batchQueueMs: 0, batchDispatched: 0, batchStatus: 'failed', lastBatchFailure: { phase: 'dispatch' } })
+  } finally { await backend.dispose() }
+})
+
 it('never repeats partial input or reissues its frame after a failed batch', async () => {
   vi.useFakeTimers()
   const { backend, live, capture, type, owner, signal } = fixture()
@@ -193,6 +363,69 @@ it('never repeats partial input or reissues its frame after a failed batch', asy
     await expect(live.action(data.sessionId, fresh.data.frameId, actions, owner, signal)).rejects.toThrow('expired')
     expect(type).toHaveBeenCalledTimes(2)
   } finally { await backend.dispose() }
+})
+
+it('bounds repeated event wakeups and forces foreground validation before the timer', async () => {
+  vi.useFakeTimers()
+  const { backend, live, desktop, capture, owner, signal, type } = fixture({ snapshotTtlMs: 30_000 })
+  let wake!: () => void
+  const unwatch = vi.fn()
+  desktop.watchChanges = (listener, id) => { expect(id).toBe(7); wake = listener; return unwatch }
+  try {
+    const { data } = await live.start(7, 'window', owner, signal)
+    for (let i = 0; i < 12; i++) { wake(); await vi.advanceTimersByTimeAsync(25) }
+    expect(capture).toHaveBeenCalledTimes(3)
+    expect(live.stats(data.sessionId, owner)).toMatchObject({ eventWakeups: 2, droppedFrames: 0 })
+    capture.mockResolvedValue(Buffer.from('changed'))
+    wake()
+    await expect(live.action(data.sessionId, data.frameId, [{ kind: 'text', text: 'once' }], owner, signal)).rejects.toThrow('expired')
+    expect(type).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(125)
+    expect(capture).toHaveBeenCalledTimes(4)
+    await live.stop(data.sessionId, owner)
+    expect(unwatch).toHaveBeenCalledOnce()
+  } finally { await backend.dispose() }
+})
+
+it('preserves one trailing event when the compositor changes during a copy', async () => {
+  vi.useFakeTimers()
+  const { backend, live, desktop, capture, owner, signal } = fixture({ snapshotTtlMs: 30_000 })
+  let wake!: () => void
+  desktop.watchChanges = listener => { wake = listener; return () => {} }
+  const copy = Promise.withResolvers<Buffer>()
+  try {
+    const { data } = await live.start(7, 'window', owner, signal)
+    capture.mockReturnValueOnce(copy.promise)
+    await vi.advanceTimersByTimeAsync(500)
+    wake(); wake(); wake()
+    copy.resolve(Buffer.from('same image'))
+    await vi.advanceTimersByTimeAsync(124)
+    expect(capture).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(capture).toHaveBeenCalledTimes(3)
+    expect(live.stats(data.sessionId, owner)).toMatchObject({ eventWakeups: 1, droppedFrames: 0 })
+    await vi.advanceTimersByTimeAsync(125)
+    expect(capture).toHaveBeenCalledTimes(3)
+  } finally { copy.resolve(Buffer.from('done')); await backend.dispose() }
+})
+
+it('drops one event tick while busy without a zero-delay retry', async () => {
+  vi.useFakeTimers()
+  const { backend, live, desktop, capture, owner, signal } = fixture()
+  let wake!: () => void
+  desktop.watchChanges = (listener, id) => { expect(id).toBeUndefined(); wake = listener; return () => {} }
+  const busy = Promise.withResolvers<void>()
+  try {
+    const { data } = await live.start(7, 'output', owner, signal)
+    const pending = backend.queue.run(signal, () => busy.promise)
+    wake()
+    await vi.advanceTimersByTimeAsync(250)
+    expect(live.stats(data.sessionId, owner).droppedFrames).toBe(1)
+    busy.resolve()
+    await pending
+    await live.frame(data.sessionId, owner, signal)
+    expect(capture).toHaveBeenCalledTimes(2)
+  } finally { busy.resolve(); await backend.dispose() }
 })
 
 it('skips busy ticks and serializes foreground work behind an active refresh', async () => {
@@ -268,6 +501,8 @@ it('limits frame age even before a scheduled refresh and reports stats only to t
     await expect(read({})).rejects.toThrow('foreign')
     await expect(read(owner)).resolves.toMatchObject({ data: { frameId: data.frameId, stats: {
       frames: 2, actions: 0, frameAgeMs: 0, droppedFrames: 0, attachmentSaves: 1, queueWaitMs: expect.any(Number), lastCaptureMs: expect.any(Number),
+      captureMs: null, encodeMs: null, attachmentMs: 0, ipcMs: expect.any(Number), bufferReuses: 0, skippedEncodes: 0,
+      inputWorkerStarts: 0, fallbackCount: 0, eventWakeups: 0, idleProbes: 0, screencopyRequests: 0,
     } } })
     expect(capture).toHaveBeenCalledTimes(2)
   } finally { await backend.dispose() }

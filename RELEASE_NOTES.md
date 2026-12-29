@@ -1,3 +1,49 @@
+# v0.17.0
+
+减少 Wayland 原生采集和键盘输入中的重复工作，同时保留逐次窗口、焦点、权限与尺寸校验。
+
+- 共享内存缓冲区只有在合成器发出 `wl_buffer.release` 后才复用，最多保留当前映射和一个备用映射，合计不超过 128 MiB。布局变化、失败、超时和关闭会释放其余映射。
+- 新增可选 `waylandKeyboard: persistent`。在支持的 Wayland 会话中，短可打印 ASCII 文本、按键和快捷键通过私有输入助手的虚拟键盘准备并派发；默认仍使用 `wtype`。中文、长文本、自定义 `wtypeCommand` 和无法准备的按键会在派发前保留 `wtype` 路径；已派发的按键失败后不会重放。
+- `computer_session_frame` 和 `computer_session_action` 的 `includeStats` 新增 `keyboardDispatches` 与 `wtypeStarts`，便于区分常驻虚拟键盘和命令行键盘路径。
+- 隔离验收流程增加显式 `--keyboard-check`，默认流程不变；无界面回放增加到 9 项。
+
+无界面回归通过 201 项 TypeScript、63 项 Python、5 项额外 Linux、9 项流程回放和两组私有协议检查。2026-12-29 在 DSH `0.4.0-alpha.3` 的隔离 niri 会话完成手动图形验收：默认 `screencopy`/`grim` 各 16 步，`--keyboard-check` 的 `screencopy`/`grim` 各 19 步，四轮均通过，最终状态均为 `{"text":"你好 sway","count":3}`，81 个安装文件与候选包逐字节一致。键盘两轮的 `keyboard-type` 和 `keyboard-clear` 分别为 `keyboardDispatches: 1/4`、`wtypeStarts: 0`；`live-batch` 均为 4 动作、2 个中间帧、0 跳帧，`live-observe` 均为 32×16 且 `verified: true`。详见[测试说明](docs/testing.md#0170-键盘复用和缓冲区)。
+
+---
+
+# v0.16.0
+
+新增局部截图和实时会话选区，支持可选的变化区域提示。观察、读帧及动作可等待窗口、可见控件、画面变化或稳定。批次可通过 `expect` 验证操作结果，超时不会重放输入。默认工具数量保持不变，可通过 `sessionWaitTool` 开启独立等待工具。
+
+---
+
+# v0.15.0
+
+原生 Wayland 上，CUA 输入的内部校验等待真实帧就绪并省去 PNG 编码。实时会话的前台刷新仍完整复制画面，若摘要与同一会话的前一幅图相同，可直接复用附件。每次成功输入都会生成新的帧号和快照。
+
+在 `computer_session_action` 或 `computer_session_frame` 传入 `includeStats: true` 可查看 `batchMs`、`batchQueueMs`、`batchDispatchMs`、`batchRefreshMs` 和已确认派发的动作数。失败后先重新观察，不要重放已发出的动作。
+
+---
+
+# v0.14.1
+
+修复同一应用有多个窗口时的目标选择。CUA 会排除非活动工作区，优先选择已聚焦的可见窗口。若还有多个候选，需要明确指定 `windowId`。输入仍要求目标已聚焦。
+
+取消和超时会立即移除尚在等待的请求。已开始的操作仍由桌面队列串行完成清理。
+
+---
+
+# v0.14.0
+
+本版减少实时桌面会话的重复采集和编码工作，保留逐步输入校验。现有配置可直接沿用。
+
+- niri 的焦点时间戳、截图完成等通知不再触发采集。窗口布局变化只唤醒涉及的窗口及整屏会话。焦点切换和工作区切换仍会通知所有会话。
+- 原生 Wayland 后台等待超时会保留原图和原时间。读帧或执行动作时，过期画面仍需同步复查。多个会话交替刷新时，各自复用自己的附件。
+- 三步原生输入批次会完成三次采集，只对最终帧编码 PNG。每步都重新检查窗口和焦点。`grim`、X11 和 Portal 继续使用完整采集。
+- `computer_session_frame` 的 `includeStats: true` 可查看采集、编码、附件保存和窗口查询耗时，以及当前会话的请求和回退次数。未提供的原生耗时显示为 `null`。
+
+---
+
 # v0.13.1
 
 修复 Wayland 输入助手在安装后找不到脚本的问题。连续的指针请求和连接检查现在可以共用同一个助手，键盘输入仍通过 `wtype` 派发。

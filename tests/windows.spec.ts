@@ -300,6 +300,9 @@ it('counts niri command launches across fallback and persistent transports with 
         check(38, 5)
         expect(backend.live.stats(data.sessionId, owner).transport).toEqual(native
           ? { inventory: 'ipc', capture: 'screencopy' } : { inventory: 'cli', capture: 'grim' })
+        expect(backend.live.stats(data.sessionId, owner)).toMatchObject({
+          ipcRequests: native ? 33 : 0, screencopyRequests: native ? 4 : 0, fallbackCount: 0,
+        })
       } finally { channel.close(); await channel.waitForClose(); await backend.dispose() }
     }
     expect(connections.size).toBe(1)

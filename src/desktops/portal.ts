@@ -178,7 +178,8 @@ export class PortalDesktop implements Desktop {
     const root = await mkdtemp(join(tmpdir(), 'dsh-portal-'))
     try {
       const path = join(root, 'frame.png')
-      z.object({ captured: z.literal(true) }).parse(await this.request({ operation: 'capture', path, maxBytes: this.config.maxImageBytes }, signal))
+      z.object({ captured: z.literal(true) }).parse(await this.request({ operation: 'capture', path,
+        ...(frame.region ? { region: frame.region } : {}), maxBytes: this.config.maxImageBytes }, signal))
       if ((await stat(path)).size > this.config.maxImageBytes) throw new Error('Screenshot exceeds maxImageBytes')
       return await readFile(path)
     } finally { await rm(root, { recursive: true, force: true }) }

@@ -238,7 +238,9 @@ export class X11Desktop implements Desktop {
     try {
       const path = join(root, 'window.png')
       if (frame.area === 'window') {
-        await this.run([this.config.importCommand, '-window', String(frame.window.id), path], signal)
+        const region = frame.region
+        const crop = region ? ['-crop', `${region.width}x${region.height}+${region.x}+${region.y}`] : []
+        await this.run([this.config.importCommand, '-window', String(frame.window.id), ...crop, path], signal)
       } else {
         const offset = (value: number) => value < 0 ? String(value) : `+${value}`
         await this.run([this.config.importCommand, '-window', 'root', '-crop',

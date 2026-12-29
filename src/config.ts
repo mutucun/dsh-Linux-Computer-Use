@@ -23,6 +23,7 @@ export interface Config {
   hyprctlCommand: string
   grimCommand: string
   waylandCapture: 'auto' | 'grim' | 'screencopy'
+  waylandKeyboard: 'wtype' | 'persistent'
   wtypeCommand: string
   pythonCommand: string
   autoProvision: boolean
@@ -43,6 +44,7 @@ export interface Config {
   snapshotTtlMs: number
   liveMaxFrameAgeMs: number
   liveAdaptiveRefresh: boolean
+  sessionWaitTool: boolean
   maxPendingCalls: number
   maxTreeNodes: number
   maxTreeDepth: number
@@ -73,6 +75,7 @@ export const Config: any = s.object({ // eslint-disable-line @typescript-eslint/
   hyprctlCommand: command('hyprctl'),
   grimCommand: command('grim'),
   waylandCapture: s.union(['auto', 'grim', 'screencopy'] as const).default('auto'),
+  waylandKeyboard: s.union(['wtype', 'persistent'] as const).default('wtype'),
   wtypeCommand: command('wtype'),
   pythonCommand: command('auto'),
   autoProvision: s.boolean().default(true),
@@ -88,6 +91,7 @@ export const Config: any = s.object({ // eslint-disable-line @typescript-eslint/
   snapshotTtlMs: duration(30_000),
   liveMaxFrameAgeMs: s.number().step(1).min(50).max(30_000).default(1_500),
   liveAdaptiveRefresh: s.boolean().default(true),
+  sessionWaitTool: s.boolean().default(false),
   maxPendingCalls: s.number().step(1).min(1).max(1024).default(32),
   maxTreeNodes: s.number().step(1).min(1).max(4096).default(256),
   maxTreeDepth: s.number().step(1).min(1).max(32).default(12),

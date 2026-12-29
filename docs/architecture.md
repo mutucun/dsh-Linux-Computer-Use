@@ -38,5 +38,7 @@ desktop.ts          Desktop 接缝：initialize / state / windowAction
 ## 连接与采集生命周期
 
 - [niri IPC](https://niri-wm.github.io/niri/IPC.html) 每次按顺序请求 `Windows`、`Workspaces` 和 `Outputs`。复用连接，每轮重新取值；连续失败或超时后按上限退避，完整成功读取后清零。事件流只发出刷新提示，不承载状态或输入授权。只有读请求允许回退到 CLI，窗口动作仍通过已有的受限助手派发一次。
-- [wlr-screencopy](https://wayland.app/protocols/wlr-screencopy-unstable-v1) 按需复制下一帧。常驻助手复用 Wayland 连接和已释放的 `wl_shm` 缓冲区，实时帧先比较原始像素摘要再决定是否 PNG 编码；后台的 `copy_with_damage` 探测超时回退完整采集。普通截图仍返回 PNG 长度头加二进制帧，空闲 30 秒后关闭助手。
+- [wlr-screencopy](https://wayland.app/protocols/wlr-screencopy-unstable-v1) 按需复制下一帧。常驻助手复用 Wayland 连接和已释放的 `wl_shm` 缓冲区。普通截图仍返回 PNG 长度头和二进制帧。助手空闲 30 秒后关闭。
+- 原生实时帧在编码前核对原始摘要。只有本会话的窗口指纹、请求摘要和有效快照都匹配时才能复用附件。切换采集区域后先做普通复制。`copy_with_damage` 超时会释放在途缓冲区并返回 `idle`，本轮不产生快照。连续 3 次超时后，下一轮做普通复制。
+- 批次中间步骤只接收与请求尺寸匹配的 `guard` 确认。助手须收到帧就绪事件并检查格式、方向和尺寸。后端再次检查窗口指纹，保留用户实际看到的图像尺寸用于映射坐标。最后一步仍采集完整图像。
 - 常驻 Wayland 输入助手只在 `probe` 声明支持时使用，复用一个私有连接；启动失败在发送前回退一次型助手，任何已发送的输入都不重放。实时刷新沿用桌面队列，停止会话会撤销该会话的快照。

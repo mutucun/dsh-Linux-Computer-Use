@@ -11,7 +11,7 @@ import { pathToFileURL } from 'node:url'
 const archive = resolve(process.argv[2] ?? '')
 assert.ok(archive.endsWith('.tgz'), 'Pass the path to a local plugin tarball')
 const root = await mkdtemp(join(tmpdir(), 'dsh-input-'))
-const paths = ['package.json', 'dist/input-worker.js', 'dist/helper.js', 'helper/input_worker.py', 'helper/desktop.py', 'helper/foreign.py']
+const paths = ['package.json', 'dist/input-worker.js', 'dist/helper.js', 'helper/input_worker.py', 'helper/desktop.py', 'helper/foreign.py', 'helper/dsh_keyboard.py']
 const servers = [], children = [], probes = [0, 0]
 let fallbacks = 0
 try {

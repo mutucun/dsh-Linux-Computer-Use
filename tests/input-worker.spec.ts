@@ -3,6 +3,11 @@ import { fileURLToPath } from 'node:url'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import { expect, it, vi } from 'vitest'
 import { makeInputHelper } from '../src/input-worker.ts'
+import { DesktopBackend } from '../src/backend.ts'
+import { WaylandDesktop } from '../src/desktops/wayland.ts'
+import { Config } from '../src/config.ts'
+import type { DesktopState } from '../src/state.ts'
+import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 
 function fixture(readOnly = () => false) {
   const stdin = new PassThrough()
@@ -72,6 +77,53 @@ it('does not retry an identity change through the one-shot helper', async () => 
   expect(run).not.toHaveBeenCalled()
   await helper.dispose()
 })
+
+it.each(['enabled', 'default', 'unicode', 'unavailable', 'lost', 'focus', 'readonly'])(
+  'only sends prepared keyboard input with fresh authorization (%s)', async mode => {
+    let readOnly = false
+    const { helper, stdin, stdout, run } = fixture(() => readOnly)
+    const state: DesktopState = { windows: [{ id: 7, title: 'Test', pid: 15, workspace_id: null, is_focused: true,
+      app_id: 'fixture', output: 'out', layout: { window_size: [100, 100], tile_pos_in_workspace_view: [0, 0], window_offset_in_tile: [0, 0] } }],
+      workspaces: [], outputs: { out: { logical: { x: 0, y: 0, width: 100, height: 100, scale: 1, transform: 'Normal' as const } } } }
+    const messages: any[] = []
+    answer(stdin, stdout, r => {
+      messages.push(r)
+      if (r.operation === 'check') return { id: r.id, matched: true }
+      if (r.operation === 'prepare_keyboard') {
+        if (mode === 'focus') state.windows[0]!.is_focused = false
+        if (mode === 'readonly') readOnly = true
+        return { id: r.id, prepared: mode !== 'unavailable' }
+      }
+      return mode === 'lost' ? { error: 'failed' } : { id: r.id, dispatched: true }
+    })
+    stdout.write('{"ready":1}\n')
+    const config = { ...Config({ waylandCapture: 'screencopy', ...(mode === 'default' ? {} : { waylandKeyboard: 'persistent' }) }),
+      readOnly: { get: () => readOnly } }
+    const route = Object.assign(async (r: object, signal: AbortSignal) => 'operation' in r && r.operation === 'probe'
+      ? { inputWorker: true, outputs: ['out'], accessibility: false, protocols: { zwlr_screencopy_manager_v1: 3, zwp_virtual_keyboard_manager_v1: 1 } }
+      : helper(r, signal), { dispose: helper.dispose })
+    const external = vi.fn(async () => '')
+    const desktop = new WaylandDesktop({ run: external }, config, route, { name: 'fixture', state: async () => structuredClone(state),
+      initialize: async () => {}, action: async () => {} }, () => ({ capture: async () => ({ png: Buffer.from('fixture') }), close: async () => {} }))
+    const backend = new DesktopBackend({ run: vi.fn() }, config, { saveImage: async () => ({ width: 100, height: 100 }) } as unknown as AttachmentStore, desktop)
+    const owner = {}, signal = AbortSignal.timeout(3000)
+    try {
+      await backend.initialize(signal)
+      const { data } = await backend.capture(7, owner, signal)
+      const input = backend.input(data.snapshotId, { kind: 'text', text: mode === 'unicode' ? '你好' : 'Ab3' }, owner, signal)
+      if (['readonly', 'focus', 'lost'].includes(mode)) await expect(input).rejects.toThrow(/read-only|changed|failed/)
+      else await expect(input).resolves.toMatchObject({ dispatched: true })
+      const fallback = ['default', 'unicode', 'unavailable'].includes(mode)
+      expect(external).toHaveBeenCalledTimes(fallback ? 1 : 0)
+      expect(run).not.toHaveBeenCalled()
+      const operations = messages.map(r => r.operation)
+      if (mode === 'enabled' || mode === 'lost') {
+        expect(operations).toEqual(['prepare_keyboard', 'keyboard'])
+        expect(messages[1]).toEqual({ operation: 'keyboard', preparedId: 1, id: 2 })
+      } else if (mode === 'unavailable') expect(operations).toEqual(['prepare_keyboard', 'check'])
+      else expect(operations).toEqual([fallback ? 'check' : 'prepare_keyboard'])
+    } finally { await backend.dispose() }
+  })
 
 it('rejects invalid handshake before sending any request', async () => {
   const { helper, stdout, stdin, run } = fixture()

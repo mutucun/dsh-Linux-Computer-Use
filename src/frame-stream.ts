@@ -27,6 +27,8 @@ export class FrameStream<T> {
   private frame: T | undefined
   private failure: unknown
   private wakePending = false
+  private lastAttempt = 0
+  eventWakeups = 0
   captures = 0
   dropped = 0
   missed = false
@@ -37,6 +39,7 @@ export class FrameStream<T> {
   get latest(): T | undefined { return this.frame }
   get error(): unknown { return this.failure }
   get isStopped(): boolean { return this.lifetime.signal.aborted }
+  get signal(): AbortSignal { return this.lifetime.signal }
   get intervalMs(): number {
     const { intervalMs } = this.options
     return typeof intervalMs === 'number' ? intervalMs : intervalMs()
@@ -49,19 +52,22 @@ export class FrameStream<T> {
     return frame
   }
 
-  private schedule(delay = this.intervalMs): void {
+  private schedule(): void {
     if (this.isStopped || this.paused) return
+    clearTimeout(this.timer)
+    // Bound event traffic even if the queue is busy or a change arrives mid-capture.
+    const delay = this.wakePending ? Math.min(this.intervalMs, Math.max(0, 125 - (Date.now() - this.lastAttempt))) : this.intervalMs
     this.timer = setTimeout(() => { void this.tick() }, delay)
     this.timer.unref?.()
   }
 
-  /** Ask for an immediate refresh after a compositor change hint. */
+  /** Make foreground validation mandatory immediately. Coalesce background work. */
   wake(): void {
-    if (this.isStopped) return
+    if (this.isStopped || this.wakePending) return
+    this.missed = true
     this.wakePending = true
     if (this.paused || this.inFlight) return
-    if (this.timer) { clearTimeout(this.timer); this.timer = undefined }
-    this.schedule(0)
+    this.schedule()
   }
 
   private async tick(): Promise<void> {
@@ -70,12 +76,12 @@ export class FrameStream<T> {
     if (this.inFlight || queue?.busy) {
       this.dropped++
       this.missed = true
-      const wake = this.wakePending
+      this.lastAttempt = Date.now()
       this.wakePending = false
-      this.schedule(wake ? 0 : this.intervalMs)
+      this.schedule()
       return
     }
-    this.wakePending = false
+    if (this.wakePending) this.eventWakeups++
     try {
       const refresh = (signal: AbortSignal) => this.refresh(signal, this.frame, true)
       if (queue) await queue.run(this.lifetime.signal, refresh, timeoutMs)
@@ -83,7 +89,7 @@ export class FrameStream<T> {
     } catch (error) {
       if (this.error === undefined) this.invalidate(error)
     } finally {
-      this.schedule(this.wakePending ? 0 : this.intervalMs)
+      this.schedule()
     }
   }
 
@@ -98,13 +104,16 @@ export class FrameStream<T> {
     const combined = AbortSignal.any([this.lifetime.signal, signal])
     combined.throwIfAborted()
     if (this.inFlight) return this.inFlight
+    this.wakePending = false
     const start = performance.now()
     try {
       this.inFlight = this.capture(combined, previous, background)
       const frame = await this.inFlight
       combined.throwIfAborted()
+      // An idle probe returns the exact prior object. It grants no new frame or freshness.
+      if (background && previous !== undefined && frame === previous) return frame
       this.frame = frame
-      this.missed = false
+      this.missed = this.wakePending
       this.lastCaptureMs = Math.round(performance.now() - start)
       this.captures++
       this.failure = undefined
@@ -113,6 +122,7 @@ export class FrameStream<T> {
       this.invalidate(error)
       throw error
     } finally {
+      this.lastAttempt = Date.now()
       this.inFlight = undefined
     }
   }
@@ -127,9 +137,7 @@ export class FrameStream<T> {
   resume(): void {
     if (this.isStopped) return
     this.paused = false
-    const wake = this.wakePending
-    this.wakePending = false
-    this.schedule(wake ? 0 : this.intervalMs)
+    this.schedule()
   }
 
   stop(): void {

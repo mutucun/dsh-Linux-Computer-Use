@@ -1,5 +1,6 @@
 /** Pure geometry, environment parsing, schema validation and deterministic queue lifetime tests. */
 import { expect, it } from 'vitest'
+import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { frameFor, mapPoint, Window, type DesktopState } from '../src/state.ts'
 import { DesktopQueue } from '../src/commands.ts'
@@ -87,4 +88,44 @@ it('serializes calls, rejects overflow, cancels queued work and joins active tea
   expect((await settled).map(result => result.status)).toEqual(['rejected', 'rejected'])
   expect(secondStarted).toBe(false)
   await expect(queue.run(new AbortController().signal, async () => {})).rejects.toThrow('unloaded')
+})
+
+it.each(['cancel', 'deadline'])('releases a waiting slot on %s before active work exits', async mode => {
+  const queue = new DesktopQueue(3, 5_000)
+  const hold = Promise.withResolvers<void>()
+  const signal = new AbortController().signal
+  const cancel = new AbortController()
+  const order: string[] = []
+  const first = queue.run(signal, () => hold.promise)
+  await nextTurn()
+  const second = queue.run(signal, async () => { order.push('second') })
+  let reason = ''
+  const removed = queue.run(cancel.signal, async () => { order.push('removed') }, mode === 'deadline' ? 10 : 5_000)
+    .catch(error => { reason = error.name })
+  try {
+    if (mode === 'cancel') cancel.abort()
+    else await delay(40)
+    await nextTurn()
+    expect(reason).toBe(mode === 'cancel' ? 'AbortError' : 'TimeoutError')
+    const replacement = queue.run(signal, async () => { order.push('replacement') })
+    expect(order).toEqual([])
+    hold.resolve()
+    await Promise.all([first, second, removed, replacement])
+    expect(order).toEqual(['second', 'replacement'])
+    expect(queue.busy).toBe(false)
+  } finally { hold.resolve(); await Promise.allSettled([first, second, removed]); await queue.dispose() }
+})
+
+it('does not release an active slot while cancellation cleanup is in progress', async () => {
+  const queue = new DesktopQueue(1, 5_000)
+  const hold = Promise.withResolvers<void>()
+  const controller = new AbortController()
+  const first = queue.run(controller.signal, async signal => { await hold.promise; signal.throwIfAborted() })
+  await nextTurn()
+  controller.abort()
+  const rejected = expect(first).rejects.toMatchObject({ name: 'AbortError' })
+  try {
+    await expect(queue.run(new AbortController().signal, async () => {})).rejects.toThrow('full')
+    expect(queue.busy).toBe(true)
+  } finally { hold.resolve(); await rejected; await queue.dispose() }
 })

@@ -9,6 +9,7 @@ import type { NativeChannel, NativeClientConfig } from '@deepseek-ai/dsh-cua/nat
 import type { DesktopBackend } from './backend.ts'
 import type { Config } from './config.ts'
 import { SCROLL_UNITS_PER_LINE } from './input.ts'
+import { windowVisibility, type DesktopState } from './state.ts'
 
 type LinuxCuaOptions = { backend: DesktopBackend; config: Config }
 type Request = { id: string; method: string; params: Record<string, any> }
@@ -71,8 +72,8 @@ function capabilities(config: Config) {
   }
 }
 
-function bounds(state: any, window: any) {
-  const output = state.outputs[window.output ?? state.workspaces.find((w: any) => w.id === window.workspace_id)?.output ?? '']?.logical
+function bounds(state: DesktopState, window: DesktopState['windows'][number]) {
+  const { output } = windowVisibility(state, window)
   const position = window.layout.tile_pos_in_workspace_view
   if (!output || !position) return { x: 0, y: 0, width: window.layout.window_size[0], height: window.layout.window_size[1] }
   const [dx, dy] = window.layout.window_offset_in_tile
@@ -106,7 +107,26 @@ async function operation(request: Request, options: LinuxCuaOptions, owner: obje
   const state = await backend.state(signal)
   signal.throwIfAborted()
   const p = request.params
-  const appWindows = (handle: string) => state.windows.filter((w: any) => (w.app_id ?? (w.pid === null ? 'unknown' : `pid:${w.pid}`)) === appIdOf(handle))
+  const appWindows = (handle: string) => state.windows.filter(w => (w.app_id ?? (w.pid === null ? 'unknown' : `pid:${w.pid}`)) === appIdOf(handle))
+  const describeWindows = () => appWindows(p.appHandle).map(w => {
+    const { isOnScreen, onCurrentSpace } = windowVisibility(state, w)
+    return { windowId: windowId(w.id), appName: w.app_id ?? 'Linux application', title: w.title ?? '',
+      bounds: bounds(state, w), isOnScreen, onCurrentSpace }
+  })
+  const chooseWindow = () => {
+    const windows = appWindows(p.appHandle)
+    if (p.windowId !== undefined) {
+      const target = windows.find(w => windowId(w.id) === p.windowId)
+      if (!target) throw new Error('Window not found')
+      return target
+    }
+    const visible = windows.filter(w => windowVisibility(state, w).isOnScreen)
+    const focused = visible.filter(w => w.is_focused)
+    if (focused.length === 1) return focused[0]!
+    if (visible.length === 1) return visible[0]!
+    if (!windows.length) throw new Error('Window not found')
+    throw new Error('No unambiguous visible window. Specify windowId or focus the target first.')
+  }
   if (request.method === 'listApps') return apps(state) as any
   if (request.method === 'findApps') return (apps(state) as any[])
     .filter(app => p.query == null || app.name.toLowerCase().includes(String(p.query).toLowerCase()) || app.identity.toLowerCase().includes(String(p.query).toLowerCase()))
@@ -117,10 +137,9 @@ async function operation(request: Request, options: LinuxCuaOptions, owner: obje
     return { appHandle: selected.id, name: selected.name, bundleId: selected.bundleId, running: true,
       authorization: { id: createHash('sha256').update(selected.identity).digest('hex'), name: selected.name } } as any
   }
-  if (request.method === 'listWindows') return appWindows(p.appHandle).map((w: any) => ({ windowId: windowId(w.id), appName: w.app_id ?? 'Linux application', title: w.title ?? '', bounds: bounds(state, w), isOnScreen: w.visible !== false, onCurrentSpace: w.visible !== false })) as any
+  if (request.method === 'listWindows') return describeWindows() as any
   if (request.method === 'activate' || request.method === 'show') {
-    const windows = appWindows(p.appHandle); const target = p.windowId ? windows.find((w: any) => windowId(w.id) === p.windowId) : windows[0]
-    if (!target) throw new Error('Window not found')
+    const target = chooseWindow()
     await backend.windowAction({ windowId: target.id, expectedAppId: target.app_id, action: 'focus' }, signal)
     return { dispatched: true, windowId: windowId(target.id), foregroundChanged: null } as any
   }
@@ -132,9 +151,12 @@ async function operation(request: Request, options: LinuxCuaOptions, owner: obje
       windowId: p.windowId, bounds: bounds(state, raw.frame.window), coordinateSpace: 'window-pixels' } as any
   }
   if (request.method === 'getState') {
-    const windowList = appWindows(p.appHandle).map((w: any) => ({ windowId: windowId(w.id), appName: w.app_id ?? 'Linux application', title: w.title ?? '', bounds: bounds(state, w), isOnScreen: w.visible !== false, onCurrentSpace: w.visible !== false }))
-    if (!p.windowId) return { appHandle: p.appHandle, windowId: null, snapshotId: `linux-snapshot:${randomUUID()}`, tree: windowList.map(w => `${w.windowId} ${w.title}`).join('\n'), windows: windowList, truncated: false } as any
-    const id = numericWindow(p.windowId); const tree = await backend.tree(id, owner, signal) as any
+    if (p.windowId === undefined) {
+      const windows = describeWindows()
+      return { appHandle: p.appHandle, windowId: null, snapshotId: `linux-snapshot:${randomUUID()}`,
+        tree: windows.map(w => `${w.windowId} ${w.title}`).join('\n'), windows, truncated: false } as any
+    }
+    const tree = await backend.tree(chooseWindow().id, owner, signal) as any
     const nodes = (tree.nodes ?? []) as TreeNode[]
     const snapshotId = `linux-snapshot:${randomUUID()}`
     const byElement = new Map<string, number>()
@@ -185,8 +207,7 @@ async function operation(request: Request, options: LinuxCuaOptions, owner: obje
     return { dispatched: true } as any
   }
   if (request.method === 'typeText' || request.method === 'paste' || request.method === 'pressKey') {
-    const windows = appWindows(p.appHandle); const target = p.windowId ? windows.find((w: any) => windowId(w.id) === p.windowId) : windows[0]
-    if (!target) throw new Error('Window not found')
+    const target = chooseWindow()
     const cap = await backend.captureForInput(target.id, owner, signal, state)
     await backend.input(cap.snapshotId, request.method === 'pressKey'
       ? { kind: 'key', key: p.key, modifiers: modifiers(p.modifiers) }

@@ -226,6 +226,18 @@ class PortalTests(unittest.TestCase):
             self.assertEqual(self.call('status'), dict(ok=True, result=dict(active=False)))
             self.assertFalse(self.call('capture', path=str(path) + '2', maxBytes=1000000)['ok'])
 
+    def test_synthetic_stream_crops_in_logical_monitor_units(self):
+        self.launch('-c', SYNTHETIC)
+        self.assertTrue(self.call('open', input=False)['ok'])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, 'crop.png')
+            capture = dict(path=str(path), maxBytes=1000000)
+            region = dict(x=5, y=10, width=40, height=30)
+            self.assertFalse(self.call('capture', **capture, region=dict(region, x=150))['ok'])
+            self.assertFalse(path.exists())
+            self.assertTrue(self.call('capture', **capture, region=region)['ok'])
+            self.assertEqual(path.read_bytes()[16:24], bytes.fromhex('000000500000003c'))
+
     def test_remote_pointer_uses_granted_devices_and_logical_bounds(self):
         self.launch('-c', SYNTHETIC)
         self.granted = 2

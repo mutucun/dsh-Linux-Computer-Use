@@ -29,7 +29,7 @@ A native Linux Computer Use provider for [DeepSeek Harness](https://github.com/d
 - **One plugin, six desktop paths.** `compositor: auto` detects niri, Sway and Hyprland first, then GNOME/KDE portals, then generic Wayland.
 - **Official DSH CUA provider.** `cua.listApps()`, `getApp()`, `getWindows()`, `getScreenshot()`, accessibility trees and typed input share DSH's authorization and Agent lifecycle.
 - **Safety by default.** Read-only until you opt in, input requires a fresh foreground screenshot, and each `snapshotId` is single-use.
-- **Test coverage.** The standard checks include 147 TypeScript tests and 52 Python tests. Separate acceptance scripts cover niri, Sway, generic Wayland, Hyprland and X11.
+- **Test coverage.** The standard checks include 201 TypeScript tests and 63 Python tests. Separate acceptance scripts cover niri, Sway, generic Wayland, Hyprland and X11.
 - **MIT, with upstream credit.** The niri foundation comes from [stevessr/dsh-niri](https://github.com/stevessr/dsh-niri/tree/2fa34ea7b97059b10c115b4a69194d5c53b9d2f2) under the MIT license.
 
 ## Install
@@ -42,9 +42,13 @@ Install the packages for the desktop session once. Native Wayland needs:
 sudo pacman -S --needed niri grim wtype python-gobject at-spi2-core
 ```
 
-Since v0.13.1 the packaged Wayland input worker handles successive pointer requests and display identity checks in one process. It exits after 30 seconds of inactivity. Keyboard input continues to use `wtype`.
+Since v0.13.1 the packaged Wayland input worker handles successive pointer requests and display identity checks in one process. It exits after 30 seconds of inactivity. Keyboard input uses `wtype` by default.
+
+In v0.14.0, live sessions filter niri events by target. Native Wayland capture reuses the session's own attachment for identical frames and skips PNG encoding on intermediate batch steps. Set `includeStats: true` on `computer_session_frame` to inspect timings, worker starts and fallbacks.
 
 niri reuses a read-only IPC connection and its event stream. With `pycairo` available in the helper interpreter, `waylandCapture: auto` tries a persistent screencopy worker that hashes raw frames before PNG encoding and reuses its shared-memory buffer. Keep `grim` installed for fallback. For the previous transport, set `niriIpc: false` and `waylandCapture: grim`. See [configuration](docs/configuration.md).
+
+In v0.17.0, `waylandKeyboard: persistent` opts into short printable ASCII text, keys and shortcuts through the persistent input worker's virtual keyboard. Non-ASCII or long text, a custom `wtypeCommand` and unsupported keys keep the `wtype` path before dispatch; a dispatched key is never replayed after a failure. Shared-memory mappings are reused only after the compositor's `wl_buffer.release`, with retained mappings capped at 128 MiB in total.
 
 X11 needs `xdotool`, ImageMagick `import` and `xrandr`. GNOME, KDE and Wayland desktops without wlroots input protocols use `xdg-desktop-portal`, PipeWire, GStreamer and `python-gobject`. The first portal capture or input request opens a system consent dialog.
 
@@ -61,8 +65,8 @@ dsh plugin --profile web add dsh-linux-computer-use
 Or download the release tarball and install it from the directory that contains it:
 
 ```sh
-curl -fLO https://github.com/mutucun/dsh-Linux-Computer-Use/releases/download/v0.13.1/dsh-linux-computer-use-0.13.1.tgz
-dsh plugin --profile web add "$PWD/dsh-linux-computer-use-0.13.1.tgz"
+curl -fLO https://github.com/mutucun/dsh-Linux-Computer-Use/releases/download/v0.17.0/dsh-linux-computer-use-0.17.0.tgz
+dsh plugin --profile web add "$PWD/dsh-linux-computer-use-0.17.0.tgz"
 ```
 
 You can also install it from [dsh-market](https://github.com/dsh-market/dsh-market): open **Plugins → Discover** and search for `dsh-Linux-Computer-Use`. To build the tarball from source, run `pnpm install --frozen-lockfile` and `pnpm pack --pack-destination .`.
@@ -105,12 +109,15 @@ Restart the profile in the current desktop session. `pythonCommand` defaults to 
 | `niri_activate` | Invoke an action advertised for an element in that tree. |
 | `computer_session_start` | Start an Agent-owned latest-frame desktop session. |
 | `computer_session_frame` | Recheck stale frames. Use `includeStats: true` to see the actual transport, timings and counters. |
-| `computer_session_action` | Run an ordered action batch on the current frame and return the next frame. |
+| `computer_session_action` | Run an ordered batch and optionally verify an `expect` condition without replaying inputs. |
+| `computer_session_wait` | Optional with `sessionWaitTool`. Check a visible window or control, change or stability. `waitFor` also works on observations and frame reads. |
 | `computer_session_stop` | Stop a live session and release its timer. |
 
 Input is opt-in. When enabling it, start with a disposable application. An output screenshot can include other windows and permit clicks anywhere on that output. Screenshot references are single-use for input. Check the current state again after acting. Screenshot attachments are retained by the DSH profile.
 
 ## Live desktop sessions
+
+Pass `region` to `niri_capture` or `computer_session_start` to crop in logical units within the selected area. Input still uses pixels of the returned image. Set `trackChanges: true` at session start to receive `changedRegions` hints.
 
 Use `computer_session_start` to open an Agent-owned session, `computer_session_frame` to read its newest frame, `computer_session_action` to act on it and `computer_session_stop` to finish. Idle sessions expire after 30 seconds. An unchanged background refresh can retain `frameId` while issuing a fresh single-use `snapshotId`. After input, use the returned frame. If capture fails, check the current state before sending further input. See [live desktop sessions](docs/live-session.md) for recovery and [host integration](docs/skydive-host.md) for voice, continuous Agent loops and screen annotations.
 

@@ -10,6 +10,73 @@ TypeScript 测试使用 DSH `0.2.2-rc.5` 的真实 Cordis 组合、原生工具�
 
 v0.11.2 用模拟时钟检验空闲释放、静止画面续期、跨工具快照失效、采集失败恢复与繁忙跳帧。模拟 Portal 进程记录授权请求，撤销共享后应只有最初的一次 `open`。Python 的 `acceptance_test.py` 单独检查验收判定和嵌套 niri 环境的套接字选择，实际桌面流程需要另行运行。
 
+### 0.17.0 键盘复用和缓冲区
+
+运行 `pnpm exec vitest run tests/input-worker.spec.ts tests/screencopy-live.spec.ts` 和 `pnpm exec vitest run tests/python.spec.ts`，再执行 `pnpm test:helper`。`node --test tests/fixtures/niri-acceptance.test.mjs` 在无显示器环境回放 9 项流程，其中新增键盘用例核对 `Ab3` 输入、退格清空和虚拟键盘派发计数；这些回放使用模拟桌面，不替代真实图形验收。
+
+手动的隔离 niri/Sway 验收可在原有命令追加显式 `--keyboard-check`，默认命令不启用该选项：
+
+```bash
+export DSH_ACCEPTANCE_PACKAGE="$PWD/release/v0.17.0/dsh-linux-computer-use-0.17.0.tgz"
+export DSH_ACCEPTANCE_PYTHON="$PWD/.venv-host/bin/python"
+python3 -B tests/fixtures/sway-acceptance.py "$(mktemp -d)" --compositor niri --capture screencopy \
+  --batch-check --observe-check --keyboard-check
+```
+
+预期新增 `keyboard-type`、`keyboard-clear` 和 `keyboard-stop` 步骤；前两步的 `stats.wtypeStarts` 为 0，`keyboardDispatches` 至少分别为 1 和 4。随后原有流程仍应完成 `你好 sway`、计数为 3、`live-observe` 和 `live-batch`。默认不传 `--keyboard-check` 时继续走原有的默认 `wtype` 路径。
+
+2026-12-29 在 DSH `0.4.0-alpha.3` 的隔离 niri 会话完成手动图形验收：默认验收的 `screencopy` 与 `grim` 各 16 步，`--keyboard-check` 的 `screencopy` 与 `grim` 各 19 步，四轮均为 `ok: true`，最终状态均为 `{"text":"你好 sway","count":3}`，每次安装的 81 个文件与候选包逐字节一致。键盘两轮的 `keyboard-type` 为 `keyboardDispatches: 1`、`wtypeStarts: 0`，`keyboard-clear` 为 `keyboardDispatches: 4`、`wtypeStarts: 0`；`live-batch` 均为 4 动作、2 个中间帧、0 跳帧、`batchStatus: completed`，`live-observe` 均为 `matched: true`、`verified: true`、区域 32×16。`screencopy` 的 `skippedEncodes` 从 1 增至 4，`grim` 为 0；两路 `transport.inventory` 均为 `ipc`。若后续复测失败，请回传模式、失败步骤、统计字段和临时目录中已脱敏的日志末段。
+
+### 0.16.0 等待、验证和局部观察
+
+`node --test tests/fixtures/niri-acceptance.test.mjs` 在无显示器环境回放窗口等待、按钮验证、稳定等待和区域参数。图形验收时使用下方隔离 niri 流程，将 `DSH_ACCEPTANCE_PACKAGE` 指向实际候选包，添加 `--batch-check --observe-check`。两条路径应有 `live-observe`，`matched` 和 `verified` 为真，图片为 32×16，最终计数仍为 3。若失败，检查本轮 `acceptance.json` 末步和 `dsh.log` 中 AT-SPI 及坐标错误。
+
+### 0.15.0 原生输入和批次计时
+
+运行 `pnpm exec vitest run tests/screencopy-live.spec.ts tests/live-session.spec.ts` 和 `pnpm test:helper`。原生 CUA 的点击、文字和按键应各有一次就绪确认，显式截图仍应返回 PNG。主动刷新不接受空闲回包。输入后即使附件相同，旧快照和旧帧也必须失效。双路径验收的 `--batch-check` 还检查累计 4 个动作和本批 3 个已确认动作，`batchStatus` 应为 `completed`。
+
+### 0.14.1 多窗口和取消
+
+运行 `pnpm exec vitest run tests/cua-linux.spec.ts tests/unit.spec.ts`。同一应用有隐藏、未聚焦和已聚焦窗口时，调整顺序不应改变目标。窗口所属工作区未知时 `onCurrentSpace` 为 `null`。取消或超时的排队请求应立即让出位置，不派发输入。正在执行的请求须先清理完成。
+
+### 0.14.0 性能与回归
+
+常规检查覆盖 170 项 TypeScript 和 56 项 Python 测试。另可运行以下无界面检查。最后一项使用带 `wayland` 和 `cairo` 的解释器连接私有合成套接字。
+
+```sh
+pnpm exec vitest run --no-cache tests/linux.spec.ts
+node --test tests/fixtures/niri-acceptance.test.mjs
+node tests/fixtures/input-package.mjs release/v0.14.0/dsh-linux-computer-use-0.14.0.tgz
+.venv-host/bin/python -B tests/fixtures/screencopy-wire.py
+```
+
+下表为无界面测试的调用次数。后台刷新使用虚拟时钟，不含首次采集。真实桌面的延迟和 CPU 占用需单独测量。
+
+| 场景 | 0.13.1 | 0.14.0 |
+| --- | ---: | ---: |
+| 连续 6 条窗口焦点时间戳变化，每条相隔 50 毫秒 | 每个会话收到 6 次提示 | 0 次提示 |
+| 单窗口静止 14.51 秒，变化探测均超时，11 次刷新 | 22 次助手请求 | 11 次助手请求，其中 9 次超时、2 次主动复制 |
+| 双窗口交替，两个摘要均未变化，共 22 次刷新 | 44 次助手请求 | 22 次助手请求 |
+| 原生点击、输入、回车三步批次 | 3 次 PNG 编码 | 1 次 PNG 编码 |
+
+三步批次仍要读取 9 次完整窗口状态，每次包含 3 条 niri IPC 请求。动作前及采集前后的校验均保留。
+
+#### 手动验收
+
+在 Arch Linux 的项目根目录准备下方列出的 Sway、niri、DSH CLI、`grim`、`wtype`、GTK 3、AT-SPI 和项目 Python 依赖。下面的命令会启动私有嵌套桌面，每轮使用独立的临时 DSH 配置和日志目录。
+
+```bash
+export DSH_ACCEPTANCE_PACKAGE="$PWD/release/v0.14.0/dsh-linux-computer-use-0.14.0.tgz"
+export DSH_ACCEPTANCE_PYTHON="$PWD/.venv-host/bin/python"
+for mode in screencopy grim; do
+  logs=$(mktemp -d) || break
+  printf '%s  %s\n' "$mode" "$logs"
+  python3 -B tests/fixtures/sway-acceptance.py "$logs" --compositor niri --capture "$mode" --batch-check || break
+done
+```
+
+两轮均应得到 `ok: true`，最终文本为 `你好 sway`，计数为 3。`live-frame` 的 `transport.inventory` 应为 `ipc`，采集路径应与命令一致。`--batch-check` 在原有流程中追加三次指针移动。`live-batch` 应有 `actions: 4` 和 `intermediateFrames: 2`。原生路径的 `skippedEncodes` 至少增加 2，`grim` 路径为 0，且 `encodeMs` 为 `null`。若失败，检查 `command -v dsh niri sway grim wtype` 和 `"$DSH_ACCEPTANCE_PYTHON" -c 'import gi, cairo, wayland'`。回传模式、失败步骤、`live-frame` 或 `live-batch` 的统计及临时目录里已脱敏的相关日志末段。
+
 ### 0.13.1 安装包回归
 
 从项目根目录运行以下命令。测试从本地包提取运行入口，使用两个私有套接字，只检查连接身份。20 次请求应由一个 Python 进程处理，回退 0 次，两个套接字各接受 20 次核对。它不连接用户桌面。

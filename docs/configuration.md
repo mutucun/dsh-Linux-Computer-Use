@@ -10,9 +10,11 @@ These settings belong to the `computer-use-archlinux` Cordis entry. `readOnly` c
 | `compositor` | `auto` | `auto` detects niri, Sway, Hyprland, a desktop portal or generic Wayland; also accepts `generic` and `portal` |
 | `niriCommand` / `swayCommand` / `hyprctlCommand` | `niri` / `swaymsg` / `hyprctl` | Compositor IPC clients; PATH names or absolute paths, never shell fragments |
 | `niriIpc` | `true` | Reuse a read-only niri socket. A custom `niriCommand` or `false` selects CLI reads. |
-| `niriEvents` | `true` | Subscribe to the niri event stream for live-refresh hints. Hints never authorize input; set `false` to disable. |
+| `niriEvents` | `true` | Filter layout and window events by target. Coalesce rapid changes. Focus and workspace changes wake all sessions. Set `false` for timer-only refresh. |
 | `waylandCapture` | `auto` | `auto` tries a persistent Wayland worker. `grim` forces the CLI. `screencopy` requires native capture. |
-| `grimCommand` / `wtypeCommand` | `grim` / `wtype` | Native Wayland capture and keyboard tools |
+| `waylandKeyboard` | `wtype` | `wtype` keeps command-line typing. `persistent` opts into the private input worker's virtual keyboard for short printable ASCII text, keys and shortcuts when `zwp_virtual_keyboard_manager_v1` and the worker are available. Non-ASCII or long text, a custom `wtypeCommand` and unsupported keys fall back before dispatch. |
+| `keyboardSettleMs` | `150` | Delay after installing a virtual keyboard keymap before its first key event. A larger value is passed to `wtype` as `-s`. |
+| `grimCommand` / `wtypeCommand` | `grim` / `wtype` | Native Wayland capture and default keyboard tools |
 | `xdotoolCommand` / `xpropCommand` / `xrandrCommand` / `importCommand` | `xdotool` / `xprop` / `xrandr` / `import` | X11 inventory, input and capture commands |
 | `pythonCommand` | `auto` | `auto` tries the managed environment, then `python3`, then provisions once. Any other value is used as written and must already import the helper dependencies |
 | `autoProvision` | `true` | Allow `auto` to create the managed virtual environment and install `python-wayland==1.0.0` |
@@ -34,6 +36,7 @@ These settings belong to the `computer-use-archlinux` Cordis entry. `readOnly` c
 | `maxSnapshots` | `16` | In-memory observation capabilities; oldest evicted first |
 | `snapshotTtlMs` | `30000` | Capability lifetime from observation completion |
 | `liveMaxFrameAgeMs` | `1500` | Maximum live observation age before a fresh check, 50–30000 ms. A missed refresh also triggers a check. |
+| `sessionWaitTool` | `false` | Register `computer_session_wait` for bounded read-only checks. `waitFor` on observe/frame and `expect` on actions remain available by default. |
 | `liveAdaptiveRefresh` | `true` | Slow down on unchanged frames and speed up after changes. Set `false` to keep the 500 ms interval. Active reads and actions reset the timer; intermediate batch frames are not saved as attachments. |
 | `maxPendingCalls` | `32` | Running plus queued calls; overflow rejects |
 | `maxTreeNodes` | `256` | Bounded accessibility traversal; result reports truncation |
@@ -48,8 +51,12 @@ Before any desktop command, startup resolves an interpreter that can import `way
 
 The native Wayland worker uses `python-wayland` and `pycairo` in the selected Python environment. It accepts `Normal` and `Flipped180` outputs with integer logical extents. The latter is a vertical flip, used by nested niri. Region requests keep their logical coordinates. The encoder combines the output flip with the frame's `Y_INVERT` flag.
 
-`auto` uses `grim -s 1` for custom `grimCommand` settings, other transforms or fractional logical extents. If the worker is unavailable, it falls back to `grim` for 30 seconds before retrying. Cancellation, identity changes, invalid payloads and size violations fail the current request. The native worker limits the shared buffer and encoded reply to 128 MiB each, with `maxImageBytes` also applied to the PNG. X11 uses ImageMagick `import`. Portal screenshots use PipeWire and GStreamer.
+`auto` uses `grim -s 1` for custom `grimCommand` settings, other transforms or fractional logical extents. If the worker is unavailable, it falls back to `grim` for 30 seconds before retrying. Cancellation, identity changes, invalid payloads and size violations fail the current request. The native worker keeps at most two shared-memory mappings within a 128 MiB total budget, and reuses a mapping only after its `wl_buffer.release`; `maxImageBytes` also applies to the PNG. X11 uses ImageMagick `import`. Portal screenshots use PipeWire and GStreamer.
+
+`waylandKeyboard: persistent` enables a fixed US XKB keymap in the private input worker for short printable ASCII text (up to 256 characters), named keys and shortcuts. The worker waits `keyboardSettleMs` once when installing the keymap and rechecks compositor identity on every dispatch. Preparation is separate from dispatch; if the keymap, focus or read-only state cannot be verified, the request keeps the `wtype` path only before any key is sent. After a key event is dispatched, a failure fails the call and is never retried. The default `wtype` mode and custom `wtypeCommand` settings are unchanged.
 
 The plugin rechecks window geometry and focus for input. Ordinary tools use stored-image pixels. The official CUA host converts to window units before native dispatch. Output-local logical coordinates are inverse-transformed before virtual-pointer input.
 
-For a live session, the native worker compares a SHA-256 of the raw frame before PNG encoding and reuses the last attachment when it is unchanged. Shared-memory buffers are reused only after the compositor releases them; a background `copy_with_damage` probe may return idle and falls back to a full live capture. Portal pointer and keyboard notifications use the D-Bus `(oa{sv}iu)` argument signature. On DSH 0.4 hosts the official CUA is installed through an `agents`-injected child context while older hosts without `agents` keep the legacy tools.
+Native live capture compares the raw frame digest before encoding. Only the same session can reuse its valid attachment. Shared-memory buffers are reused after release. An idle `copy_with_damage` probe leaves the previous timestamp and snapshot unchanged. After three consecutive timeouts the next scheduled refresh copies normally. A stale foreground read, explicit refresh or missed tick requires a fresh copy. Intermediate batch steps wait for a validated frame and skip PNG encoding. The final step always returns an image.
+
+Portal pointer and keyboard notifications use the D-Bus `(oa{sv}iu)` argument signature. On DSH 0.4 hosts the official CUA is installed through an `agents`-injected child context while older hosts without `agents` keep the legacy tools.
