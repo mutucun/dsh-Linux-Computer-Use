@@ -53,7 +53,7 @@ export async function waitFor(backend: DesktopBackend, owner: object | undefined
         }
         attempts++
         if (condition.kind === 'windowVisible') {
-          const state = await (initial ? liveOperations.run(initial.counters, () => backend.state(current)) : backend.state(current))
+          const state = await (initial ? liveOperations.run(initial.counters, () => backend.state(current, owner)) : backend.state(current, owner))
           const matches = state.windows.filter(w => (condition.windowId === undefined || w.id === condition.windowId) &&
             (condition.appId === undefined || w.app_id === condition.appId) && (condition.title === undefined || w.title === condition.title) &&
             (condition.focused === undefined || w.is_focused === condition.focused) && windowVisibility(state, w).isOnScreen)

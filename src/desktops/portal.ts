@@ -11,10 +11,14 @@ import type { Helper } from '../helper.ts'
 import type { Desktop, PointerEvent } from '../desktop.ts'
 import type { Frame, DesktopState } from '../state.ts'
 import { outputTarget } from '../windows/generic.ts'
+import { projectKWin, type KWinTarget } from '../windows/kwin.ts'
+import type { WindowRequest } from '../windows.ts'
 
 const helperPath = fileURLToPath(new URL('../../helper/portal.py', import.meta.url))
 const Probe = z.object({ screencast: z.boolean(), remoteDesktop: z.boolean(), pointer: z.boolean(), keyboard: z.boolean() })
-const Grant = z.object({ width: z.number().positive(), height: z.number().positive(), pointer: z.boolean(), keyboard: z.boolean() })
+const Grant = z.object({ width: z.number().positive(), height: z.number().positive(), pointer: z.boolean(), keyboard: z.boolean(),
+  position: z.tuple([z.number().int(), z.number().int()]).optional() })
+const Status = z.object({ active: z.boolean(), kwin: z.unknown().optional() })
 const Ack = z.object({ dispatched: z.literal(true) })
 const Reply = z.discriminatedUnion('ok', [z.object({ ok: z.literal(true), result: z.unknown() }), z.object({ ok: z.literal(false), error: z.string() })])
 
@@ -78,7 +82,8 @@ export class PortalConnection {
 }
 
 type Connection = Pick<PortalConnection, 'request' | 'close'>
-type Active = z.infer<typeof Grant> & { owner: object | undefined; sessionId: string; input: boolean; connection: Connection }
+type Active = z.infer<typeof Grant> & { owner: object | undefined; sessionId: string; input: boolean; connection: Connection
+  targets?: Map<number, KWinTarget> }
 
 export class PortalDesktop implements Desktop {
   readonly name = 'portal'
@@ -86,7 +91,11 @@ export class PortalDesktop implements Desktop {
   private active: Active | undefined
   private idle: NodeJS.Timeout | undefined
   private closing = Promise.resolve()
-  constructor(private readonly config: Config, private readonly connect: () => Connection, private readonly helper: Helper) {}
+  private readonly kde: boolean
+  constructor(private readonly config: Config, private readonly connect: () => Connection, private readonly helper: Helper,
+    shell = process.env.XDG_CURRENT_DESKTOP ?? '') {
+    this.kde = config.kdeWindows === true && shell.split(':').some(value => /^(kde|plasma)$/iu.test(value))
+  }
 
   async initialize(signal: AbortSignal) {
     const connection = this.connect()
@@ -125,14 +134,27 @@ export class PortalDesktop implements Desktop {
     }
   }
 
+  ownsGrant(id: string, owner: object | undefined) {
+    return this.active?.sessionId === id && this.active.owner === owner && !(this.active.input && this.config.readOnly.get())
+  }
+
+  async releaseOwner(owner: object) {
+    if (this.active?.owner === owner) await this.dispose()
+  }
+
   async prepareCapture(id: number, area: Frame['area'], owner: object | undefined, signal: AbortSignal, grantId?: string) {
-    if (id !== 0 || area !== 'output') throw new Error('Use windowId 0 with area: output to choose a monitor in the portal')
+    signal.throwIfAborted()
+    const monitor = id === 0 && area === 'output'
+    const window = this.kde && owner && id !== 0 && area === 'window'
+    if (!monitor && !window) throw new Error('Use windowId 0 with area: output to choose a monitor in the portal')
     if (this.config.allowedAppIds.length) throw new Error('Monitor sharing is unavailable with allowedAppIds')
     if (!this.available?.screencast) throw new Error('This desktop portal does not support monitor sharing')
     const input = !this.config.readOnly.get() && !!this.available?.remoteDesktop && (this.available.keyboard || this.available.pointer)
-    if (grantId !== undefined) {
+    if (grantId !== undefined || window) {
       // Never re-open consent or replace another Agent's selection from a timer.
-      if (this.active?.sessionId !== grantId || this.active.owner !== owner) throw new Error('Portal sharing ended or changed; start a new session')
+      if (!this.active || this.active.owner !== owner || (grantId !== undefined && this.active.sessionId !== grantId)) {
+        throw new Error('Portal sharing ended or changed; start a new session')
+      }
       if (input !== this.active.input) {
         await this.dispose()
         throw new Error('Portal permissions changed; start a new session')
@@ -144,7 +166,8 @@ export class PortalDesktop implements Desktop {
     signal.throwIfAborted()
     const connection = this.connect()
     try {
-      const grant = Grant.parse(await connection.request({ operation: 'open', input }, signal))
+      const grant = Grant.parse(await connection.request({ operation: 'open', input,
+        ...(this.kde && owner ? { kdeWindows: true } : {}) }, signal))
       signal.throwIfAborted()
       if (input && this.config.readOnly.get()) throw new Error('Desktop changed to read-only during consent')
       this.active = { ...grant, owner, sessionId: randomUUID(), input, connection }
@@ -152,51 +175,86 @@ export class PortalDesktop implements Desktop {
     } catch (error) { await connection.close(); throw error }
   }
 
-  async state(signal: AbortSignal): Promise<DesktopState> {
+  async state(signal: AbortSignal, owner?: object, windowId?: number): Promise<DesktopState> {
     if (this.active && this.active.input && this.config.readOnly.get()) await this.dispose()
-    if (this.active) {
-      const status = z.object({ active: z.boolean() }).parse(await this.request({ operation: 'status' }, signal))
+    const query = this.kde && owner !== undefined && windowId !== 0 && !this.config.allowedAppIds.length
+    let inventory: ReturnType<typeof projectKWin>
+    if (this.active && this.active.owner === owner) {
+      const current = this.active
+      delete current.targets
+      const status = Status.parse(await this.request({ operation: 'status', ...(query ? { windows: true } : {}) }, signal))
+      signal.throwIfAborted()
       if (!status.active) await this.dispose()
+      else if (query) {
+        inventory = projectKWin(status.kwin, current)
+        if (inventory) current.targets = inventory.targets
+      }
     }
-    const session = this.active
+    const session = this.active?.owner === owner ? this.active : undefined
     if (!this.available?.screencast || this.config.allowedAppIds.length) {
       return { windows: [], outputs: {}, workspaces: [], notices: [this.config.allowedAppIds.length
         ? 'Portal monitor sharing cannot enforce allowedAppIds.' : 'No ScreenCast monitor source. Check the desktop portal backend.'] }
     }
     const target = outputTarget('Shared monitor', session?.sessionId ?? 'pending')
     return {
-      windows: [target], workspaces: [], outputs: session ? { 'Shared monitor': { logical: {
-        x: 0, y: 0, width: session.width, height: session.height, scale: 1, transform: 'Normal',
+      windows: [target, ...(inventory?.windows ?? [])], workspaces: inventory ? [inventory.workspace] : [], outputs: session ? { 'Shared monitor': { logical: {
+        x: session.position?.[0] ?? 0, y: session.position?.[1] ?? 0, width: session.width, height: session.height, scale: 1, transform: 'Normal',
       } } } : {},
       notices: [session ? `Shared monitor. Granted pointer=${session.pointer}, keyboard=${session.keyboard}. Keyboard follows desktop focus.`
-        : 'Use niri_capture with windowId 0 and area=output. The system portal will ask the user to select one monitor.'],
+        : 'Use niri_capture with windowId 0 and area=output. The system portal will ask the user to select one monitor.',
+      ...(session && query ? [inventory?.notice ?? 'KWin unavailable or ambiguous. Only the shared monitor is available.'] : [])],
     }
   }
 
+  private selection(frame: Frame) {
+    if (!this.active || frame.window.sessionId !== this.active.sessionId) throw new Error('Portal selection changed')
+    if (frame.window.targetKind === 'portal' && frame.area === 'output') return {}
+    const target = this.active.targets?.get(frame.window.id)
+    if (frame.area !== 'window' || !target?.active || !target.clear) throw new Error('KWin target unavailable')
+    return { target }
+  }
+
   async capture(frame: Frame, signal: AbortSignal) {
-    if (frame.window.sessionId !== this.active?.sessionId) throw new Error('Portal selection changed')
     const root = await mkdtemp(join(tmpdir(), 'dsh-portal-'))
     try {
       const path = join(root, 'frame.png')
-      z.object({ captured: z.literal(true) }).parse(await this.request({ operation: 'capture', path,
-        ...(frame.region ? { region: frame.region } : {}), maxBytes: this.config.maxImageBytes }, signal))
+      const { x, y, width, height } = frame
+      const region = frame.area === 'window' ? { x, y, width, height } : frame.region
+      z.object({ captured: z.literal(true) }).parse(await this.request({ operation: 'capture', path, ...this.selection(frame),
+        ...(region ? { region } : {}), maxBytes: this.config.maxImageBytes }, signal))
       if ((await stat(path)).size > this.config.maxImageBytes) throw new Error('Screenshot exceeds maxImageBytes')
       return await readFile(path)
     } finally { await rm(root, { recursive: true, force: true }) }
   }
 
-  private async send(device: 'keyboard' | 'pointer', request: object, signal: AbortSignal) {
+  private async send(device: 'keyboard' | 'pointer', request: object, signal: AbortSignal, frame: Frame) {
     if (!this.active?.input || !this.active[device] || this.config.readOnly.get()) throw new Error(`Portal ${device} access not granted`)
-    Ack.parse(await this.request(request, signal))
+    Ack.parse(await this.request({ ...request, ...this.selection(frame) }, signal))
   }
   pointer(event: PointerEvent, frame: Frame, signal: AbortSignal) {
-    if (frame.window.sessionId !== this.active?.sessionId) throw new Error('Portal selection changed')
     return this.send('pointer', { operation: 'pointer', kind: event.kind, button: event.button, axis: event.axis,
-      amount: event.amount, ...event.point, toX: event.target?.x, toY: event.target?.y }, signal)
+      amount: event.amount, ...event.point, toX: event.target?.x, toY: event.target?.y }, signal, frame)
   }
-  type(text: string, signal: AbortSignal) { return this.send('keyboard', { operation: 'type', text }, signal) }
-  key(key: string, modifiers: string[], signal: AbortSignal) { return this.send('keyboard', { operation: 'key', key, modifiers }, signal) }
-  async windowAction(): Promise<never> { throw new Error('The sharing portal does not manage application windows') }
-  tree(request: object, signal: AbortSignal) { return this.helper({ ...request, platform: 'portal' }, signal) }
+  type(text: string, signal: AbortSignal, frame: Frame) { return this.send('keyboard', { operation: 'type', text }, signal, frame) }
+  key(key: string, modifiers: string[], signal: AbortSignal, frame: Frame) { return this.send('keyboard', { operation: 'key', key, modifiers }, signal, frame) }
+  async windowAction(request: WindowRequest, signal: AbortSignal, owner?: object) {
+    const session = this.active
+    const target = session?.targets?.get(request.windowId)
+    signal.throwIfAborted()
+    if (!this.kde || request.action !== 'focus' || !target || !session || !owner || session.owner !== owner) {
+      throw new Error('Only focus on a current KWin window is supported by the portal')
+    }
+    if (this.config.readOnly.get() || !session.input || !(session.pointer || session.keyboard)) {
+      throw new Error('Portal input access is required for focus')
+    }
+    if (!target.active) Ack.parse(await this.request({ operation: 'focus', target }, signal))
+    signal.throwIfAborted()
+  }
+  async tree(request: object, signal: AbortSignal) {
+    if (this.kde && 'operation' in request && (request.operation === 'key_event' || request.operation === 'toggle_mouse')) {
+      throw new Error('KWin window input requires a complete pressKey, click or drag operation')
+    }
+    return this.helper({ ...request, platform: 'portal' }, signal)
+  }
   activate(request: object, signal: AbortSignal) { return this.tree(request, signal) }
 }

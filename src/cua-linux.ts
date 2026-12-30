@@ -74,11 +74,27 @@ function capabilities(config: Config) {
 
 function bounds(state: DesktopState, window: DesktopState['windows'][number]) {
   const { output } = windowVisibility(state, window)
+  if (output && (window.targetKind === 'portal' || window.targetKind === 'output')) {
+    return { x: output.x, y: output.y, width: output.width, height: output.height }
+  }
   const position = window.layout.tile_pos_in_workspace_view
   if (!output || !position) return { x: 0, y: 0, width: window.layout.window_size[0], height: window.layout.window_size[1] }
   const [dx, dy] = window.layout.window_offset_in_tile
   return { x: output.x + Math.ceil(position[0] + dx), y: output.y + Math.ceil(position[1] + dy),
     width: Math.floor(window.layout.window_size[0]), height: Math.floor(window.layout.window_size[1]) }
+}
+
+// PR #5: the host compares these dimensions with the original PNG before scaling.
+// Decoding and cropping stay in the existing capture pipeline.
+const pngHeader = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex')
+function screenshotSize(data: Buffer, frame: { width: number; height: number; window: { targetKind?: string | undefined } }) {
+  if (data.length >= 24 && data.subarray(0, 16).equals(pngHeader)) {
+    const pixelWidth = data.readUInt32BE(16), pixelHeight = data.readUInt32BE(20)
+    if (!pixelWidth || !pixelHeight) throw new Error('Empty PNG image')
+    return { pixelWidth, pixelHeight }
+  }
+  if (frame.window.targetKind) throw new Error('Missing PNG dimensions')
+  return { pixelWidth: frame.width, pixelHeight: frame.height }
 }
 
 function apps(state: any) {
@@ -104,7 +120,7 @@ function snapshotNode(snapshots: Map<string, Snapshot>, p: Record<string, any>):
 async function operation(request: Request, options: LinuxCuaOptions, owner: object, snapshots: Map<string, Snapshot>, signal: AbortSignal): Promise<JsonValue> {
   const { backend } = options
   if (request.method === 'getCapabilities') return capabilities(options.config) as any
-  const state = await backend.state(signal)
+  const state = await backend.state(signal, owner)
   signal.throwIfAborted()
   const p = request.params
   const appWindows = (handle: string) => state.windows.filter(w => (w.app_id ?? (w.pid === null ? 'unknown' : `pid:${w.pid}`)) === appIdOf(handle))
@@ -140,15 +156,18 @@ async function operation(request: Request, options: LinuxCuaOptions, owner: obje
   if (request.method === 'listWindows') return describeWindows() as any
   if (request.method === 'activate' || request.method === 'show') {
     const target = chooseWindow()
-    await backend.windowAction({ windowId: target.id, expectedAppId: target.app_id, action: 'focus' }, signal)
+    await backend.windowAction({ windowId: target.id, expectedAppId: target.app_id, action: 'focus' }, signal, owner)
     return { dispatched: true, windowId: windowId(target.id), foregroundChanged: null } as any
   }
   if (request.method === 'screenshot') {
     const id = numericWindow(p.windowId)
-    if (!appWindows(p.appHandle).some(w => w.id === id)) throw new Error('Window not found')
-    const raw = await backend.nativeCapture(id, signal, 'window', state)
-    return { mimeType: 'image/png', data: raw.data.toString('base64'), pixelWidth: raw.frame.width, pixelHeight: raw.frame.height,
-      windowId: p.windowId, bounds: bounds(state, raw.frame.window), coordinateSpace: 'window-pixels' } as any
+    const target = appWindows(p.appHandle).find(w => w.id === id)
+    if (!target) throw new Error('Window not found')
+    const output = target.targetKind === 'portal' || target.targetKind === 'output'
+    const { data, frame } = await backend.nativeCapture(id, signal, output ? 'output' : 'window', state, owner)
+    const box = output ? { x: frame.outputX, y: frame.outputY, width: frame.width, height: frame.height } : bounds(state, frame.window)
+    return { mimeType: 'image/png', data: data.toString('base64'), ...screenshotSize(data, frame),
+      windowId: p.windowId, bounds: box, coordinateSpace: 'window-pixels' } as any
   }
   if (request.method === 'getState') {
     if (p.windowId === undefined) {
@@ -235,14 +254,14 @@ export function createLinuxCuaChannel(options: LinuxCuaOptions): NativeChannel {
   const input = new PassThrough(); const output = new PassThrough(); const owner = {}
   const snapshots = new Map<string, Snapshot>()
   const pending = new Map<string, AbortController>()
-  let resolveClosed!: () => void
+  let resolveClosed!: (cleanup: Promise<void> | undefined) => void
   const done = new Promise<void>(resolve => { resolveClosed = resolve })
   let buffer = ''; let closed = false
   function finish() {
-    if (!closed || pending.size) return
+    if (!closed || pending.size || output.writableEnded) return
     snapshots.clear()
     output.end()
-    resolveClosed()
+    resolveClosed(options.backend.releaseOwner?.(owner))
   }
   function close() {
     if (closed) return
@@ -263,7 +282,8 @@ export function createLinuxCuaChannel(options: LinuxCuaOptions): NativeChannel {
       pending.set(id, controller)
       try {
         const result = await options.backend.queue.run(controller.signal,
-          signal => operation(request, options, owner, snapshots, signal))
+          signal => operation(request, options, owner, snapshots, signal),
+          request.method === 'screenshot' ? options.backend.captureTimeoutMs : undefined)
         if (!closed) output.write(JSON.stringify({ id, result }) + '\n')
       } finally {
         pending.delete(id)

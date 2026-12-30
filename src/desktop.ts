@@ -51,11 +51,13 @@ export interface Desktop {
   initialize(signal: AbortSignal): Promise<unknown>
   /** A live refresh may only reuse the grant selected on its first capture. */
   prepareCapture?(windowId: number, area: Frame['area'], owner: object | undefined, signal: AbortSignal, grantId?: string): Promise<void>
+  ownsGrant?(id: string, owner: object | undefined): boolean
+  releaseOwner?(owner: object): Promise<void>
   dispose?(): Promise<void>
   /** Read windows, workspaces and logical outputs. */
-  state(signal: AbortSignal): Promise<DesktopState>
+  state(signal: AbortSignal, owner?: object, windowId?: number): Promise<DesktopState>
   /** Dispatch one semantic window action; identity has already been rechecked. */
-  windowAction(request: WindowRequest, signal: AbortSignal): Promise<void>
+  windowAction(request: WindowRequest, signal: AbortSignal, owner?: object): Promise<void>
   /** Capture exactly this frame and return PNG bytes. */
   capture(frame: Frame, signal: AbortSignal, hint?: CaptureHint): Promise<Buffer>
   /** Private live-session path for backends with native change detection. */
@@ -68,9 +70,9 @@ export interface Desktop {
   prepareKeyboard?(action: { kind: 'text'; text: string } | { kind: 'key'; key: string; modifiers: string[] },
     signal: AbortSignal): Promise<(() => Promise<void>) | undefined> | undefined
   /** Type literal text into the focused surface. */
-  type(text: string, signal: AbortSignal): Promise<void>
+  type(text: string, signal: AbortSignal, frame: Frame): Promise<void>
   /** Press one key with modifiers. */
-  key(key: string, modifiers: string[], signal: AbortSignal): Promise<void>
+  key(key: string, modifiers: string[], signal: AbortSignal, frame: Frame): Promise<void>
   /** Read a bounded accessibility tree; the caller validates the payload. */
   tree(request: object, signal: AbortSignal): Promise<unknown>
   /** Invoke one advertised accessibility action; the caller validates the payload. */

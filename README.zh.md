@@ -29,7 +29,7 @@
 - **一个插件，六种桌面路径。** `compositor: auto` 依次识别 niri、Sway、Hyprland、GNOME/KDE 门户，最后尝试通用 Wayland。
 - **官方 DSH CUA provider。** `cua.listApps()`、`getApp()`、`getWindows()`、`getScreenshot()`、无障碍树和结构化输入，共用 DSH 的授权与 Agent 生命周期。
 - **默认安全。** 未显式开启前保持只读；输入要求当前前台窗口的新截图；每个 `snapshotId` 只能使用一次。
-- **测试覆盖。** 常规检查包含 201 个 TypeScript 测试、63 个 Python 测试，另有 niri、Sway、通用 Wayland、Hyprland、X11 隔离验收脚本。
+- **测试覆盖。** 常规检查包含 231 个 TypeScript 测试、73 个 Python 测试，另有 niri、Sway、通用 Wayland、Hyprland、X11 隔离验收脚本。
 - **MIT 开源，保留上游署名。** niri 基础实现来自 [stevessr/dsh-niri](https://github.com/stevessr/dsh-niri/tree/2fa34ea7b97059b10c115b4a69194d5c53b9d2f2)，沿用其 MIT 许可。
 
 ## 安装
@@ -50,6 +50,8 @@ niri 默认复用只读 IPC 和事件通知。助手解释器能导入 `cairo` �
 
 v0.17.0 可在支持的 Wayland 会话显式设置 `waylandKeyboard: persistent`，让常驻输入助手处理短可打印 ASCII 文本、按键和快捷键。中文、长文本、自定义 `wtypeCommand` 或无法准备的按键会在派发前保留 `wtype` 路径；已经派发的按键失败后不会重放。共享内存缓冲只有在合成器确认释放后才会复用，保留映射总量不超过 128 MiB。
 
+v0.18.0 在 KDE Plasma Wayland 增加可选的 `kdeWindows: true`。用户通过 portal 选择共享显示器并授权后，才会读取当前桌面中完整位于该显示器内的 KWin 窗口、焦点和光标；支持窗口级区域截图、焦点切换和受限输入。其他显示器或虚拟桌面、被遮挡/最小化窗口以及无法确认的几何信息不会猜测，默认 `false` 保持原行为。详见[配置说明](docs/configuration.md)。
+
 X11 需要 `xdotool`、ImageMagick 的 `import` 和 `xrandr`。GNOME、KDE 及没有 wlroots 专用输入协议的 Wayland 桌面使用 `xdg-desktop-portal`、PipeWire、GStreamer 和 `python-gobject`，首次选择屏幕或输入设备时会显示系统授权对话框。
 
 `python-gobject` 和 `at-spi2-core` 供无障碍工具使用；只要截图和坐标输入时可跳过，并设 `accessibility: false`。后端还需要 `python-wayland`，Arch 没有这个包，系统 `pip` 又被 PEP 668 拦住。首次启动时插件会在 `~/.local/share/dsh-linux-computer-use/venv` 自建虚拟环境、从 PyPI 安装 `python-wayland==1.0.0`，之后直接复用，因此**首次启动需要联网**。可用 `pipIndexUrl` 换镜像，或用 `autoProvision: false` 自行管理环境。
@@ -65,8 +67,8 @@ dsh plugin --profile web add dsh-linux-computer-use
 或下载 Release 附件后，在安装包所在目录执行：
 
 ```sh
-curl -fLO https://github.com/mutucun/dsh-Linux-Computer-Use/releases/download/v0.17.0/dsh-linux-computer-use-0.17.0.tgz
-dsh plugin --profile web add "$PWD/dsh-linux-computer-use-0.17.0.tgz"
+curl -fLO https://github.com/mutucun/dsh-Linux-Computer-Use/releases/download/v0.18.0/dsh-linux-computer-use-0.18.0.tgz
+dsh plugin --profile web add "$PWD/dsh-linux-computer-use-0.18.0.tgz"
 ```
 
 也可以在 [dsh-market](https://github.com/dsh-market/dsh-market) 中打开 **Plugins → Discover**，搜索 `dsh-Linux-Computer-Use` 安装。从源码构建可执行 `pnpm install --frozen-lockfile` 和 `pnpm pack --pack-destination .`。
@@ -152,3 +154,5 @@ dsh plugin --profile web add "$PWD/dsh-linux-computer-use-0.17.0.tgz"
 各后端分别验证截图、窗口定位和输入。GNOME/KDE 的真实系统授权对话框仍需要在对应会话手动确认，能力报告会明确列出降级项。发行及市场收录流程见[发布清单](docs/releasing.md)。
 
 上游 [stevessr/dsh-niri](https://github.com/stevessr/dsh-niri/tree/2fa34ea7b97059b10c115b4a69194d5c53b9d2f2) **只支持 niri**。本项目参考并复用了它的 niri 实现——窗口与坐标模型、命令执行、工具定义和 Python Wayland helper 都源自该项目，原 [MIT 许可与署名](LICENSE) 一并保留——并在其上扩展了 Sway、Hyprland、通用 Wayland、X11 和桌面门户适配器，以及 Python 环境自动准备、DSH 组合包封装和 Linux 能力探测。
+
+KDE/KWin 窗口支持基于 [zhdzh-good 的 PR #5](https://github.com/mutucun/dsh-Linux-Computer-Use/pull/5) 与原始提交 `e7c429d`；适配后继续保留原作者的工作与署名。

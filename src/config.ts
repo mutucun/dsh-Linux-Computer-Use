@@ -15,6 +15,7 @@ export interface Config {
   compositor: 'auto' | 'niri' | 'sway' | 'hyprland' | 'generic' | 'portal'
   portalTimeoutMs: number
   portalIdleMs: number
+  kdeWindows: boolean
   allowOutputInput: boolean
   niriCommand: string
   niriIpc: boolean
@@ -67,6 +68,7 @@ export const Config: any = s.object({ // eslint-disable-line @typescript-eslint/
   importCommand: command('import'),
   compositor: s.union(['auto', 'niri', 'sway', 'hyprland', 'generic', 'portal'] as const).default('auto'),
   portalTimeoutMs: duration(90_000), portalIdleMs: duration(120_000),
+  kdeWindows: s.boolean().default(false),
   allowOutputInput: s.boolean().default(false),
   niriCommand: command('niri'),
   niriIpc: s.boolean().default(true),

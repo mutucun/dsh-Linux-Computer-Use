@@ -1,5 +1,6 @@
 /** Niri observations, bounded snapshot capabilities and serialized desktop operations. */
 import { createHash, randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { z } from 'zod'
 import type { Config } from './config.ts'
@@ -96,8 +97,8 @@ export class DesktopBackend {
    * @param signal - execution cancellation.
    * @returns parsed windows, stable workspace ids and logical output geometry.
    */
-  async state(signal: AbortSignal): Promise<DesktopState> {
-    const state = await this.desktop.state(signal)
+  async state(signal: AbortSignal, owner?: object, windowId?: number): Promise<DesktopState> {
+    const state = await this.desktop.state(signal, owner, windowId)
     return { ...state, windows: allowedWindows(state, this.config.allowedAppIds) }
   }
 
@@ -105,9 +106,11 @@ export class DesktopBackend {
    * @param signal - invocation cancellation.
    * @returns current state and the selected session's capabilities.
    */
-  async observe(signal: AbortSignal) {
-    const state = await this.state(signal)
-    const result = { ...state, capabilities: this.capabilities, readOnly: this.config.readOnly.get() }
+  async observe(signal: AbortSignal, owner?: object) {
+    const state = await this.state(signal, owner)
+    const capabilities = state.windows.some(w => w.targetKind === 'kwin')
+      ? { ...this.capabilities as object, windowActions: ['focus'] } : this.capabilities
+    const result = { ...state, capabilities, readOnly: this.config.readOnly.get() }
     if (!this.independentAccessibility()) return result
     try {
       return { ...result, accessibilityTargets: await this.accessibleTargets(signal) }
@@ -132,7 +135,7 @@ export class DesktopBackend {
     await this.desktop.prepareCapture?.(windowId, area, owner, signal, live?.grantId)
     signal.throwIfAborted()
     const beforeState = performance.now()
-    const frame = frameFor(await this.state(signal), windowId, area, live?.region ?? region)
+    const frame = frameFor(await this.state(signal, owner, windowId), windowId, area, live?.region ?? region)
     const initialMs = performance.now() - beforeState
     const cached = live?.last
     const expected = live?.hint?.compare ?? live?.hint?.previous
@@ -143,7 +146,7 @@ export class DesktopBackend {
       ? live?.hint : undefined
     const request: CaptureHint = hint ?? { live: true }
     if (live?.trackChanges) request.trackChanges = true
-    const { sample, verifyMs } = await this.checkedSample(frame, signal, live ? request : undefined)
+    const { sample, verifyMs } = await this.checkedSample(frame, signal, owner, live ? request : undefined)
     signal.throwIfAborted()
     let attachmentMs = 0
     let image: ImageAttachmentRef
@@ -177,7 +180,8 @@ export class DesktopBackend {
       live.transport = this.desktop.transport?.() ?? { capture: this.desktop.name, inventory: this.desktop.name }
       if (frame.window.sessionId) live.grantId = frame.window.sessionId
       live.last = { fingerprint: frame.fingerprint, digest, ...(sample.rawDigest ? { rawDigest: sample.rawDigest } : {}), image,
-        valid: () => this.snapshots.has(snapshotId) && expires > Date.now(),
+        valid: () => this.snapshots.has(snapshotId) && expires > Date.now() &&
+          (!frame.window.sessionId || this.desktop.ownsGrant?.(frame.window.sessionId, owner) !== false),
         release: () => { this.snapshots.delete(snapshotId) } }
     }
     const unchanged = cached?.fingerprint === frame.fingerprint && cached.digest === digest
@@ -186,13 +190,13 @@ export class DesktopBackend {
       ...(frame.region ? { region: { ...frame.region } } : {}), coordinates: 'stored-image-pixels' }, image }
   }
 
-  private async checkedSample(frame: Frame, signal: AbortSignal, hint?: CaptureHint) {
+  private async checkedSample(frame: Frame, signal: AbortSignal, owner: object | undefined, hint?: CaptureHint) {
     signal.throwIfAborted()
     const sample: LiveSample = hint && this.desktop.captureLive
       ? await this.desktop.captureLive(frame, signal, hint)
       : { kind: 'png', data: await this.desktop.capture(frame, signal, hint) }
     const beforeState = performance.now()
-    if (frameFor(await this.state(signal), frame.window.id, frame.area, frame.region).fingerprint !== frame.fingerprint) {
+    if (frameFor(await this.state(signal, owner, frame.window.id), frame.window.id, frame.area, frame.region).fingerprint !== frame.fingerprint) {
       throw new Error('Window changed during capture; capture again')
     }
     if (sample.kind === 'png' && sample.data.byteLength > this.config.maxImageBytes) throw new Error('Screenshot exceeds maxImageBytes')
@@ -200,16 +204,23 @@ export class DesktopBackend {
   }
 
   /** Capture raw PNG bytes for the official CUA native protocol. */
-  async nativeCapture(windowId: number, signal: AbortSignal, area: Frame['area'] = 'window', observed?: DesktopState) {
+  async nativeCapture(windowId: number, signal: AbortSignal, area: Frame['area'] = 'window', observed?: DesktopState, owner?: object) {
     signal.throwIfAborted()
-    const frame = frameFor(observed ?? await this.state(signal), windowId, area)
-    const { sample } = await this.checkedSample(frame, signal)
+    if (this.desktop.prepareCapture) {
+      const grant = observed?.windows.find(w => w.id === windowId)?.sessionId
+      if (!owner || !grant) throw new Error('Missing portal observation')
+      const picker = windowId === 0 && area === 'output' && grant === 'pending'
+      await this.desktop.prepareCapture(windowId, area, owner, signal, picker ? undefined : grant)
+      if (picker) observed = undefined
+    }
+    const frame = frameFor(observed ?? await this.state(signal, owner, windowId), windowId, area)
+    const { sample } = await this.checkedSample(frame, signal, owner)
     if (sample.kind !== 'png') throw new Error('Missing native image')
     return { data: sample.data, frame }
   }
 
-  private async guardInput(frame: Frame, signal: AbortSignal) {
-    const { sample } = await this.checkedSample(frame, signal, this.desktop.captureLive ? { live: true, guard: true } : undefined)
+  private async guardInput(frame: Frame, signal: AbortSignal, owner: object | undefined) {
+    const { sample } = await this.checkedSample(frame, signal, owner, this.desktop.captureLive ? { live: true, guard: true } : undefined)
     signal.throwIfAborted()
     if (sample.kind !== 'guard' && sample.kind !== 'png') throw new Error('Missing input observation')
   }
@@ -220,7 +231,7 @@ export class DesktopBackend {
     this.writable()
     await this.desktop.prepareCapture?.(windowId, 'window', owner, signal)
     const frame = frameFor(observed, windowId, 'window')
-    await this.guardInput(frame, signal)
+    await this.guardInput(frame, signal, owner)
     const { width, height } = frame
     const snapshotId = this.remember({ kind: 'image', owner, frame, image: { width, height }, expires: Date.now() + this.config.snapshotTtlMs })
     return { snapshotId, width, height }
@@ -233,9 +244,9 @@ export class DesktopBackend {
     const last = live.last
     if (!last) throw new Error('Missing batch reference frame')
     await this.desktop.prepareCapture?.(windowId, area, owner, signal, live.grantId)
-    const frame = frameFor(await this.state(signal), windowId, area, live.region)
+    const frame = frameFor(await this.state(signal, owner, windowId), windowId, area, live.region)
     if (frame.fingerprint !== last.fingerprint) throw new Error('Window changed during batch')
-    await this.guardInput(frame, signal)
+    await this.guardInput(frame, signal, owner)
     const { width, height } = last.image
     const snapshotId = this.remember({ kind: 'image', owner, frame, image: { width, height }, fresh,
       expires: Date.now() + this.config.snapshotTtlMs })
@@ -247,17 +258,30 @@ export class DesktopBackend {
    * @param signal - invocation cancellation.
    * @returns dispatch acknowledgement and a fresh, non-atomic state observation.
    */
-  async windowAction(request: { windowId: number; expectedAppId: string | null; action: 'focus' | 'move' | 'float' | 'tile'; workspaceId?: number | undefined }, signal: AbortSignal) {
+  async windowAction(request: { windowId: number; expectedAppId: string | null; action: 'focus' | 'move' | 'float' | 'tile'; workspaceId?: number | undefined }, signal: AbortSignal, owner?: object) {
     this.writable()
-    const state = await this.state(signal)
+    const state = await this.state(signal, owner)
     const window = state.windows.find(item => item.id === request.windowId)
     if (!window || window.app_id !== request.expectedAppId) throw new Error('Window identity changed or is not allowed; observe again')
     if (request.action === 'move' && !state.workspaces.some(item => item.id === request.workspaceId)) throw new Error('A current workspaceId is required for move')
     this.writable()
     this.snapshots.clear()
     const target: WindowRequest = { windowId: request.windowId, action: request.action, ...(request.workspaceId === undefined ? {} : { workspaceId: request.workspaceId }) }
-    await this.desktop.windowAction(target, signal)
-    return { dispatched: true, ...await this.state(signal) }
+    await this.desktop.windowAction(target, signal, owner)
+    let after = await this.state(signal, owner)
+    if (window.targetKind === 'kwin') {
+      // KWin applies focus asynchronously. Only repeat observations, never the action.
+      for (let attempt = 0; ; attempt++) {
+        signal.throwIfAborted()
+        const current = after.windows.find(w => w.id === window.id && w.sessionId === window.sessionId &&
+          w.app_id === window.app_id && w.pid === window.pid)
+        if (current?.is_focused) break
+        if (!current || attempt >= 5) throw new Error('KWin focus not confirmed. Observe again before continuing.')
+        await delay(40, undefined, { signal })
+        after = await this.state(signal, owner)
+      }
+    }
+    return { dispatched: true, ...after }
   }
 
   /** Dispatch one pixel/keyboard operation, consuming its fresh observation token.
@@ -296,8 +320,8 @@ export class DesktopBackend {
     this.writable()
     this.snapshots.clear() // Failed or partial input also invalidates earlier capabilities.
     if (sendPrepared) await sendPrepared()
-    else if (action.kind === 'text') await this.desktop.type(action.text, signal)
-    else if (action.kind === 'key') await this.desktop.key(action.key, action.modifiers, signal)
+    else if (action.kind === 'text') await this.desktop.type(action.text, signal, snapshot.frame)
+    else if (action.kind === 'key') await this.desktop.key(action.key, action.modifiers, signal, snapshot.frame)
     else {
       await this.desktop.pointer({
         kind: action.kind, button: action.button, axis: action.axis, amount: action.amount,
@@ -371,6 +395,10 @@ export class DesktopBackend {
     return z.object({ dispatched: z.literal(true) }).parse(await this.desktop.activate({ ...this.accessibilityRequest(snapshot.target), operation: 'act', node, action }, signal))
   }
 
+  releaseOwner(owner: object) {
+    return this.desktop.releaseOwner?.(owner)
+  }
+
   /** Stop pending input before the plugin releases the exclusive provider slot. */
   async dispose(): Promise<void> { await this.live.dispose(); await this.queue.dispose(); this.snapshots.clear(); await this.desktop.dispose?.() }
 
@@ -409,7 +437,7 @@ export class DesktopBackend {
     if (!snapshot || snapshot.owner !== owner || snapshot.expires <= Date.now()) throw new Error('Unknown, expired, consumed, or foreign snapshotId; observe again')
     const changed = snapshot.kind === 'tree'
       ? JSON.stringify(await this.semanticTarget(snapshot.target.id, signal)) !== JSON.stringify(snapshot.target)
-      : frameFor(await this.state(signal), snapshot.frame.window.id, snapshot.frame.area, snapshot.frame.region).fingerprint !== snapshot.frame.fingerprint
+      : frameFor(await this.state(signal, owner, snapshot.frame.window.id), snapshot.frame.window.id, snapshot.frame.area, snapshot.frame.region).fingerprint !== snapshot.frame.fingerprint
     if (changed) throw new Error('Focus, identity or window geometry changed; observe again')
     if (snapshot.expires <= Date.now()) throw new Error('Snapshot expired during validation; observe again')
     return snapshot

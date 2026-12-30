@@ -13,6 +13,7 @@ desktop.ts          Desktop 接缝：initialize / state / windowAction
    │      ├─ desktops/screencopy.ts ↔ helper/screencopy.py ↔ wl_shm
    │      └─ windows/       niri IPC ｜ swaymsg ｜ hyprctl ｜ foreign-toplevel
    ├─ desktops/portal.ts     xdg-desktop-portal + PipeWire + GStreamer
+   │      └─ windows/kwin.ts ↔ helper/kwin.py (kdeWindows opt-in)
    └─ desktops/x11.ts        XTest 输入 + import 截图 + EWMH 窗口树
 ```
 
@@ -22,6 +23,7 @@ desktop.ts          Desktop 接缝：initialize / state / windowAction
 - **Wayland 内部再分窗口层**。三个合成器的截图与输入是同一套 wlroots 协议，只有窗口枚举与语义动作不同，因此 `WindowLayer` 是第二级接缝。
 - **通用 Wayland 只承诺协议提供的能力**。foreign-toplevel 没有窗口矩形，generic 适配器返回输出目标，窗口级截图降级为 `area: output`；协议身份不唯一时拒绝聚焦，不按枚举顺序猜窗口。
 - **门户是带授权状态的桌面适配器**。ScreenCast 与 RemoteDesktop 会话只属于发起 Agent，系统撤销、EOF、PipeWire EOS 和空闲超时都会关闭会话。
+- **KDE/KWin 窗口层绑定到门户授权**。仅在 `kdeWindows: true` 且用户选定显示器后查询当前桌面窗口；清单、焦点、截图和输入都重新核对所属会话与显示器，无法确认时只保留整屏。KWin 适配复用 Portal 的原生区域裁剪和逐次指纹校验，不缓存窗口状态用于授权。
 - **共享后端保留不变量**：快照单次使用、输入前重新观察、只读开关、串行化与取消。这些与显示服务器无关，不该被复制到每个实现里。
 
 ## 新增一个显示服务器

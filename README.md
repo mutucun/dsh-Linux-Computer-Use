@@ -29,7 +29,7 @@ A native Linux Computer Use provider for [DeepSeek Harness](https://github.com/d
 - **One plugin, six desktop paths.** `compositor: auto` detects niri, Sway and Hyprland first, then GNOME/KDE portals, then generic Wayland.
 - **Official DSH CUA provider.** `cua.listApps()`, `getApp()`, `getWindows()`, `getScreenshot()`, accessibility trees and typed input share DSH's authorization and Agent lifecycle.
 - **Safety by default.** Read-only until you opt in, input requires a fresh foreground screenshot, and each `snapshotId` is single-use.
-- **Test coverage.** The standard checks include 201 TypeScript tests and 63 Python tests. Separate acceptance scripts cover niri, Sway, generic Wayland, Hyprland and X11.
+- **Test coverage.** The standard checks include 231 TypeScript tests and 73 Python tests. Separate acceptance scripts cover niri, Sway, generic Wayland, Hyprland and X11.
 - **MIT, with upstream credit.** The niri foundation comes from [stevessr/dsh-niri](https://github.com/stevessr/dsh-niri/tree/2fa34ea7b97059b10c115b4a69194d5c53b9d2f2) under the MIT license.
 
 ## Install
@@ -50,6 +50,8 @@ niri reuses a read-only IPC connection and its event stream. With `pycairo` avai
 
 In v0.17.0, `waylandKeyboard: persistent` opts into short printable ASCII text, keys and shortcuts through the persistent input worker's virtual keyboard. Non-ASCII or long text, a custom `wtypeCommand` and unsupported keys keep the `wtype` path before dispatch; a dispatched key is never replayed after a failure. Shared-memory mappings are reused only after the compositor's `wl_buffer.release`, with retained mappings capped at 128 MiB in total.
 
+In v0.18.0, KDE Plasma Wayland gains the opt-in `kdeWindows: true` setting. Only after the user selects a monitor through the portal does it query KWin for the current desktop's windows that fit entirely inside that monitor, along with focus and cursor position. Window-level region capture, focus and guarded input are supported. Other monitors or virtual desktops, covered or minimized windows and ambiguous geometry are not guessed; the default `false` keeps the previous behavior. See [configuration](docs/configuration.md).
+
 X11 needs `xdotool`, ImageMagick `import` and `xrandr`. GNOME, KDE and Wayland desktops without wlroots input protocols use `xdg-desktop-portal`, PipeWire, GStreamer and `python-gobject`. The first portal capture or input request opens a system consent dialog.
 
 `python-gobject` and `at-spi2-core` serve the accessibility tools; skip them and set `accessibility: false` if you only need screenshots and pointer input. The helper also needs `python-wayland`, which Arch does not package and system `pip` refuses to install (PEP 668). On first start the plugin creates its own virtual environment under `~/.local/share/dsh-linux-computer-use/venv`, installs `python-wayland==1.0.0` from PyPI and reuses it afterwards, so that first start needs network access. Set `pipIndexUrl` to use a mirror, or `autoProvision: false` to manage the environment yourself.
@@ -65,8 +67,8 @@ dsh plugin --profile web add dsh-linux-computer-use
 Or download the release tarball and install it from the directory that contains it:
 
 ```sh
-curl -fLO https://github.com/mutucun/dsh-Linux-Computer-Use/releases/download/v0.17.0/dsh-linux-computer-use-0.17.0.tgz
-dsh plugin --profile web add "$PWD/dsh-linux-computer-use-0.17.0.tgz"
+curl -fLO https://github.com/mutucun/dsh-Linux-Computer-Use/releases/download/v0.18.0/dsh-linux-computer-use-0.18.0.tgz
+dsh plugin --profile web add "$PWD/dsh-linux-computer-use-0.18.0.tgz"
 ```
 
 You can also install it from [dsh-market](https://github.com/dsh-market/dsh-market): open **Plugins → Discover** and search for `dsh-Linux-Computer-Use`. To build the tarball from source, run `pnpm install --frozen-lockfile` and `pnpm pack --pack-destination .`.
@@ -150,3 +152,5 @@ Input requires a fresh screenshot of the current foreground window. A `snapshotI
 - Platform claims follow protocol capabilities and tested behavior. A distribution is supported when it provides the selected desktop's dependencies and session services. See the [release checklist](docs/releasing.md) for packaging.
 
 Upstream [stevessr/dsh-niri](https://github.com/stevessr/dsh-niri/tree/2fa34ea7b97059b10c115b4a69194d5c53b9d2f2) **supports niri only**. This project references and reuses its niri implementation — the window and coordinate model, command execution, tool definitions and the Python Wayland helper all come from that project, and its MIT notice is kept in [LICENSE](LICENSE) — while adding Sway, Hyprland, generic Wayland, X11 and portal adapters, Python provisioning, DSH bundle packaging and Linux capability detection.
+
+KDE/KWin window support is adapted from [zhdzh-good's PR #5](https://github.com/mutucun/dsh-Linux-Computer-Use/pull/5) and its original commit `e7c429d`; the original author's credit is retained.

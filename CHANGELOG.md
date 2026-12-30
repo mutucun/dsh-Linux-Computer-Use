@@ -2,6 +2,13 @@
 
 按版本倒序。每版都经过 `pnpm typecheck`、`pnpm lint`、`pnpm test`、`pnpm test:helper`。
 
+## 0.18.0
+
+- 在 KDE Plasma Wayland 增加可选的 `kdeWindows: true`（默认 `false`）：用户在 portal 对话框选定显示器并授权后，才通过 KWin D-Bus 查询当前桌面、完整位于所选显示器的窗口、焦点和光标；支持窗口级截图、焦点切换和受限输入。
+- KWin 窗口只属于当前门户授权 Agent；默认不枚举窗口，不启动时探测，不缓存窗口状态用于输入授权。快照与实时帧绑定门户会话、显示器/桌面/活动、几何、焦点和遮挡状态，撤销、重新选屏、遮挡或歧义时拒绝旧操作并保留整屏行为。
+- 复用现有 GStreamer 区域裁剪与逻辑坐标换算；CUA 截图使用实际 PNG 像素尺寸，KWin 窗口模式下拒绝未绑定窗口的全局 AT-SPI `sendKeyEvent`/`toggleMouse`。保留既有 niri/Sway/Hyprland/generic/X11/Portal 路径。
+- KDE/KWin 原始设计来自 [zhdzh-good 的 PR #5](https://github.com/mutucun/dsh-Linux-Computer-Use/pull/5)（原提交 `e7c429d`），保留原作者署名；本版适配 0.17.0 架构并补充自动化测试与手动验收说明。
+
 ## 0.17.0
 
 - 新增可选 `waylandKeyboard: persistent`：在支持的 Wayland 会话中复用私有输入助手的虚拟键盘处理短可打印 ASCII 文本、按键和快捷键；默认仍为 `wtype`。非 ASCII、长文本、自定义 `wtypeCommand` 和不支持的按键在派发前回退，已派发的按键失败后不会重放。`includeStats` 增加 `keyboardDispatches` 和 `wtypeStarts`。

@@ -134,6 +134,7 @@ class Portal:
         self.stream_error = None
         self.revoked = False
         self.kwin_legacy = None
+        self.kwin = None
 
     def connect(self):
         if GI_ERROR:
@@ -260,6 +261,7 @@ class Portal:
             self.bus.close_sync(None)
 
     def close(self):
+        self.kwin = None
         session, self.session = self.session, None
         if self.pipeline:
             from gi.repository import Gst
@@ -307,7 +309,7 @@ class Portal:
             self.check_disconnect(10)
         raise TimeoutError('No frames received from PipeWire')
 
-    def open(self, enable_input):
+    def open(self, enable_input, kde_windows=False):
         if type(enable_input) is not bool or self.session:
             raise ValueError('Expected boolean input and no existing portal session')
         gi.require_version('Gst', '1.0')
@@ -346,7 +348,19 @@ class Portal:
             granted = result.get('devices', 0) & devices
             self.pointer = bool(size and granted & POINTER)
             self.keyboard = bool(granted & KEYBOARD)
-            return dict(width=self.width, height=self.height, pointer=self.pointer, keyboard=self.keyboard)
+            grant = dict(width=self.width, height=self.height, pointer=self.pointer, keyboard=self.keyboard)
+            if kde_windows is True and size:
+                position = info.get('position')
+                if position is None or (isinstance(position, tuple) and len(position) == 2 and
+                                        all(type(v) is int for v in position)):
+                    from kwin import KWin
+                    self.kwin = KWin(self, position)
+                    bound = self.kwin.bind()
+                    self.check_disconnect()
+                    self.check()
+                    if bound is not None:
+                        grant['position'] = bound
+            return grant
         except BaseException:
             self.close()
             raise
@@ -447,14 +461,24 @@ class Portal:
         if operation == 'probe':
             return self.probe()
         if operation == 'open':
-            return self.open(request['input'])
+            return self.open(request['input'], request.get('kdeWindows'))
         if operation == 'close':
             self.close()
             return dict(closed=True)
         if operation == 'status':
+            if self.active() and self.kwin and request.get('windows') is True:
+                report = self.kwin.inventory()
+                if self.active():
+                    return dict(active=True, kwin=report)
             return dict(active=self.active())
         if not self.active():
             raise RuntimeError('No active portal session')
+        if 'target' in request or operation == 'focus':
+            if not self.kwin:
+                raise PermissionError('No KWin window access')
+            self.kwin.guard(request)
+            if operation == 'focus':
+                return dict(dispatched=True)
         if operation == 'capture':
             sample = self.sink.get_property('last-sample')
             crop = crop_filter(sample, request['region'], (self.width, self.height)) if 'region' in request else ''

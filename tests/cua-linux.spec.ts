@@ -5,6 +5,7 @@ import { createCuaApi } from '@deepseek-ai/dsh-cua/api'
 import { createLinuxCuaChannel } from '../src/cua-linux.ts'
 import { DesktopQueue } from '../src/commands.ts'
 import { DesktopBackend } from '../src/backend.ts'
+import { portalFixture } from './kwin-fixture.ts'
 import type { Desktop } from '../src/desktop.ts'
 import type { Config } from '../src/config.ts'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
@@ -237,6 +238,47 @@ it('uses native CUA units once for 4K pointers and keeps stored-image scaling fo
     expect((await send('click', { x: 0, y: 0 })).error.message).toContain('Focus')
     expect(pointer).toHaveBeenCalledTimes(4)
   } finally { channel.close(); await channel.waitForClose(); await backend.dispose() }
+})
+
+it('opens a monitor explicitly on its own CUA channel and reports real portal pixels alongside logical KWin bounds', async () => {
+  const { backend, config, signal, requests, window, fixture } = portalFixture()
+  const channel = createLinuxCuaChannel({ backend, config })
+  const other = createLinuxCuaChannel({ backend, config })
+  const list = async (target = channel) => NativeAppsResult.parse((await reply(target, { method: 'listApps', params: {} })).result)
+  try {
+    await backend.initialize(signal)
+    const apps = await list()
+    expect(apps).toHaveLength(1)
+    expect(requests).toEqual([{ operation: 'probe' }])
+    const monitor = { appHandle: apps[0]!.id, windowId: 'linux-window:0' }
+    const selected = await reply(channel, { method: 'screenshot', params: monitor })
+    expect(selected.error).toBeUndefined()
+    expect(NativeScreenshotResult.parse(selected.result)).toMatchObject({ pixelWidth: 2560, pixelHeight: 1440,
+      bounds: { x: -1280, y: 45, width: 1280, height: 720 } })
+    const appHandle = (await list()).find(a => a.identity === window.appId)!.id
+    const [editor] = WindowsResult.parse((await reply(channel, { method: 'listWindows', params: { appHandle } })).result)
+    expect(editor?.bounds).toEqual({ x: -1260, y: 75, width: 640, height: 420 })
+    const params = { appHandle, windowId: editor!.windowId }
+    const image = await reply(channel, { method: 'screenshot', params })
+    expect(NativeScreenshotResult.parse(image.result)).toMatchObject({ pixelWidth: 1280, pixelHeight: 840, bounds: editor!.bounds })
+    expect(await list(other)).toHaveLength(1)
+    expect((await reply(other, { method: 'screenshot', params })).error).toBeDefined()
+    expect((await reply(channel, { method: 'click', params: { ...params, x: 100, y: 80 } })).result.dispatched).toBe(true)
+    expect(requests.at(-1)).toMatchObject({ operation: 'pointer', x: 120, y: 110 })
+    window.clear = false
+    const previous = requests.length
+    expect((await reply(channel, { method: 'screenshot', params })).error).toBeDefined()
+    expect(requests.slice(previous).some(r => r.operation === 'capture')).toBe(false)
+    expect(requests.filter(r => r.operation === 'open')).toHaveLength(1)
+    other.close(); await other.waitForClose()
+    expect(fixture.closed).toBe(1)
+    channel.close(); await channel.waitForClose()
+    expect(fixture.closed).toBe(2)
+  } finally {
+    channel.close(); other.close()
+    await Promise.all([channel.waitForClose(), other.waitForClose()])
+    await backend.dispose()
+  }
 })
 
 it('answers capability queries without accessing a display', async () => {

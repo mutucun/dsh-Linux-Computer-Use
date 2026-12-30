@@ -9,7 +9,7 @@ export const Window = z.object({
   id, title: z.string().nullable(), app_id: z.string().nullable(), pid: id.nullable(),
   workspace_id: id.nullable(), is_focused: z.boolean(),
   output: z.string().optional(), visible: z.boolean().optional(),
-  targetKind: z.enum(['output', 'portal', 'accessibility']).optional(),
+  targetKind: z.enum(['output', 'portal', 'kwin', 'accessibility']).optional(),
   sessionId: z.string().optional(),
   layout: z.object({ tile_pos_in_workspace_view: pair.nullable(), window_offset_in_tile: pair, window_size: pair }),
 })
@@ -65,6 +65,9 @@ export function windowVisibility(state: DesktopState, window: Frame['window']) {
 export function frameFor(state: DesktopState, windowId: number, area: 'window' | 'output' = 'window', crop?: Region): Frame {
   const window = state.windows.find(item => item.id === windowId)
   if (!window) throw new Error('Window no longer exists; observe again')
+  if (window.targetKind === 'kwin' && (area !== 'window' || !window.is_focused)) {
+    throw new Error('Focus the KWin window and use area: window')
+  }
   const { name, output, isOnScreen } = windowVisibility(state, window)
   const position = window.layout.tile_pos_in_workspace_view
   if (!name || !output || !isOnScreen) throw new Error('Window is not visible; focus it with niri_window, then capture again')

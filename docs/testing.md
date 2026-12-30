@@ -10,6 +10,34 @@ TypeScript 测试使用 DSH `0.2.2-rc.5` 的真实 Cordis 组合、原生工具�
 
 v0.11.2 用模拟时钟检验空闲释放、静止画面续期、跨工具快照失效、采集失败恢复与繁忙跳帧。模拟 Portal 进程记录授权请求，撤销共享后应只有最初的一次 `open`。Python 的 `acceptance_test.py` 单独检查验收判定和嵌套 niri 环境的套接字选择，实际桌面流程需要另行运行。
 
+### 0.18.0 KDE/KWin 窗口适配
+
+无界面回归：
+
+```bash
+pnpm exec vitest run tests/windows.spec.ts tests/cua-linux.spec.ts tests/live-session.spec.ts tests/plugin.spec.ts
+pnpm test:helper
+```
+
+新增用例覆盖 `kdeWindows` 默认关闭、授权前不查询 KWin、显式选屏与所有者隔离、重新选屏、授权撤销、焦点/几何/遮挡/桌面变化、负坐标和 1600×1067 逻辑 / 2160×1440 实际像素的缩放裁剪、CUA 双通道与真实 PNG 尺寸、全局 AT-SPI 拒绝，以及私有总线上 KWin 脚本的加载、单独运行和卸载。`node --test tests/fixtures/niri-acceptance.test.mjs` 的 9 项既有回放保持不变。
+
+真实 KDE Plasma 6 Wayland 的手动验收仍为 ⏳，需要 KWin scripting、`xdg-desktop-portal-kde`、`python-gobject`、GStreamer/PipeWire 和一个可丢弃的 KDE 会话。安装本候选包后，在独立的 DSH profile 中配置：
+
+```yaml
+- id: computer-use-archlinux
+  config:
+    readOnly: false
+    kdeWindows: true
+```
+
+1. 先保持 `kdeWindows: false`（或未配置）启动，确认 `niri_observe` 只显示 `Shared monitor` 目标，不出现 KWin 窗口；再改为 `true` 并重启或重新加载。
+2. 用 `niri_capture` 的 `windowId: 0, area: output` 打开 portal 对话框并选择一个显示器。确认 `niri_observe` 的 notice 包含 KWin 清单/光标；只应看到当前桌面、完整位于该显示器内的窗口。其他显示器、其他桌面和部分移出显示器的窗口不应作为可操作窗口出现。
+3. 聚焦一个未遮挡的 KWin 窗口并截图；`niri_capture` 的窗口图片应匹配该窗口区域，`niri_input` 的点击、文字和快捷键应落在该窗口。覆盖该窗口、切换焦点或切换桌面后，旧的 `snapshotId`/实时帧必须被拒绝；`niri_capture` 不得返回被遮挡窗口的可见屏幕内容。
+4. 在有 1600×1067 逻辑 / 2160×1440 物理缩放的 KDE 显示器上重复截图与点击，确认物理图片尺寸、逻辑 `bounds` 和实际落点一致。选中非主显示器时也应使用正确局部坐标。
+5. 在 `readOnly: false` 下撤销 portal 共享或关闭 DSH；旧快照应拒绝，后台刷新不得再次弹出授权对话框。CUA 中 `listWindows`/`screenshot` 应使用逻辑 `bounds` 和实际 PNG 像素；`sendKeyEvent`/`toggleMouse` 应明确拒绝，`click`/`typeText`/`drag` 仅在聚焦且无遮挡的目标上工作。
+
+失败时请回传 Plasma/KWin 版本、KScreen 输出几何与缩放、所选显示器、失败工具、错误文字、相关 `acceptance`/DSH 日志脱敏末段，以及窗口是否最小化、被遮挡或位于其他虚拟桌面/活动。不要发送无关窗口标题、令牌或私人路径。
+
 ### 0.17.0 键盘复用和缓冲区
 
 运行 `pnpm exec vitest run tests/input-worker.spec.ts tests/screencopy-live.spec.ts` 和 `pnpm exec vitest run tests/python.spec.ts`，再执行 `pnpm test:helper`。`node --test tests/fixtures/niri-acceptance.test.mjs` 在无显示器环境回放 9 项流程，其中新增键盘用例核对 `Ab3` 输入、退格清空和虚拟键盘派发计数；这些回放使用模拟桌面，不替代真实图形验收。

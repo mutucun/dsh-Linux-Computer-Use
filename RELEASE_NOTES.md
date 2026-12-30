@@ -1,3 +1,16 @@
+# v0.18.0
+
+本版为 KDE Plasma Wayland 增加可选的 KWin 窗口支持，默认保持现有 portal 整屏行为。
+
+- 显式配置 `kdeWindows: true` 后，用户通过 portal 选定显示器并授权后，KWin 只提供当前桌面、完整位于该显示器内的窗口清单、焦点与光标位置。
+- 窗口级截图复用现有 PipeWire/GStreamer 流和区域裁剪；焦点切换与输入在派发前重新核对门户会话、所属 Agent、窗口几何、焦点、遮挡及所在桌面/显示器。遮挡、其他显示器/工作区、授权撤销或几何歧义时只保留共享显示器，不猜测窗口。
+- CUA 在获得授权后可列出并截图 KWin 窗口，截图 `pixelWidth`/`pixelHeight` 为实际 PNG 像素；`sendKeyEvent`/`toggleMouse` 因使用全局 AT-SPI 事件而在该模式拒绝。
+- 原始 KDE/KWin 实现与窗口枚举设计来自 [zhdzh-good 的 PR #5](https://github.com/mutucun/dsh-Linux-Computer-Use/pull/5)（原提交 `e7c429d`）。本版保留其贡献与署名，适配当前架构并补充测试与验收说明。
+
+无界面回归通过本仓库现有测试与新增的私有 D-Bus/合成 KWin 用例。**真实 KDE Plasma 6 Wayland 窗口、授权、遮挡、多显示器和缩放验收仍需在 KDE 会话手动执行（⏳）**；步骤见[测试说明](docs/testing.md#0180-kdekwin-窗口适配)。
+
+---
+
 # v0.17.0
 
 减少 Wayland 原生采集和键盘输入中的重复工作，同时保留逐次窗口、焦点、权限与尺寸校验。
