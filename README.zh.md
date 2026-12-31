@@ -9,9 +9,12 @@
 
 > **让 DeepSeek Harness 真正住进你的 Linux 桌面：niri / Sway / Hyprland / 通用 Wayland / X11 / xdg-desktop-portal，一个插件全覆盖。**
 
+> [!IMPORTANT]
+> 如果 DeepSeek Harness 官方发布 Linux 版 Computer Use 插件，本插件将不再维护。
+
 ![功能总览：观察、操作、六种桌面路径、官方 DSH cua provider](assets/demo.gif)
 
-这是一个面向 Linux 的 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) Computer Use provider。v0.8 在 DSH `0.3.0-rc.4` 及更高版本上注册官方 `cua` provider，同时保留旧版 `niri_*` 工具。它通过原生 Wayland、通用 Wayland、X11 与桌面门户适配器完成截图、点击、输入（含中文）、滚动、拖拽和 AT-SPI 无障碍树读取，默认只读，输入需要显式开启。详见 [CUA 架构](docs/cua.md) 和 [测试说明](docs/testing.md)。
+这是一个面向 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的社区插件，为 Linux 桌面接入官方 Computer Use（CUA）接口。它支持截图、点击、输入（含中文）、滚动、拖拽和读取 AT-SPI 无障碍树。默认只读，输入需要显式开启。详见 [CUA 架构](docs/cua.md) 和 [测试说明](docs/testing.md)。
 
 ## 为什么选这个插件
 
@@ -29,7 +32,7 @@
 - **一个插件，六种桌面路径。** `compositor: auto` 依次识别 niri、Sway、Hyprland、GNOME/KDE 门户，最后尝试通用 Wayland。
 - **官方 DSH CUA provider。** `cua.listApps()`、`getApp()`、`getWindows()`、`getScreenshot()`、无障碍树和结构化输入，共用 DSH 的授权与 Agent 生命周期。
 - **默认安全。** 未显式开启前保持只读；输入要求当前前台窗口的新截图；每个 `snapshotId` 只能使用一次。
-- **测试覆盖。** 常规检查包含 231 个 TypeScript 测试、73 个 Python 测试，另有 niri、Sway、通用 Wayland、Hyprland、X11 隔离验收脚本。
+- **测试覆盖。** 常规检查包含 TypeScript 和 Python 无界面测试，另有官方 CUA 宿主测试及 niri、Sway、通用 Wayland、Hyprland、X11 隔离验收脚本。
 - **MIT 开源，保留上游署名。** niri 基础实现来自 [stevessr/dsh-niri](https://github.com/stevessr/dsh-niri/tree/2fa34ea7b97059b10c115b4a69194d5c53b9d2f2)，沿用其 MIT 许可。
 
 ## 安装
@@ -50,7 +53,7 @@ niri 默认复用只读 IPC 和事件通知。助手解释器能导入 `cairo` �
 
 v0.17.0 可在支持的 Wayland 会话显式设置 `waylandKeyboard: persistent`，让常驻输入助手处理短可打印 ASCII 文本、按键和快捷键。中文、长文本、自定义 `wtypeCommand` 或无法准备的按键会在派发前保留 `wtype` 路径；已经派发的按键失败后不会重放。共享内存缓冲只有在合成器确认释放后才会复用，保留映射总量不超过 128 MiB。
 
-v0.18.0 在 KDE Plasma Wayland 增加可选的 `kdeWindows: true`。用户通过 portal 选择共享显示器并授权后，才会读取当前桌面中完整位于该显示器内的 KWin 窗口、焦点和光标；支持窗口级区域截图、焦点切换和受限输入。其他显示器或虚拟桌面、被遮挡/最小化窗口以及无法确认的几何信息不会猜测，默认 `false` 保持原行为。详见[配置说明](docs/configuration.md)。
+v0.18.0 在 KDE Plasma Wayland 增加可选的 `kdeWindows: true`。用户通过门户选屏并授权后，插件才读取当前桌面中完整位于该显示器内的 KWin 窗口、焦点和光标。清单排除 KWin 标记为禁止采集的窗口及其临时子窗。窗口截图和输入要求目标聚焦且无遮挡。首次裁剪或观察到目标变化后，必须等到时间戳有效的新帧。默认 `false` 保持原有整屏行为。详见[配置说明](docs/configuration.md)。
 
 X11 需要 `xdotool`、ImageMagick 的 `import` 和 `xrandr`。GNOME、KDE 及没有 wlroots 专用输入协议的 Wayland 桌面使用 `xdg-desktop-portal`、PipeWire、GStreamer 和 `python-gobject`，首次选择屏幕或输入设备时会显示系统授权对话框。
 
@@ -64,11 +67,10 @@ X11 需要 `xdotool`、ImageMagick 的 `import` 和 `xrandr`。GNOME、KDE 及�
 dsh plugin --profile web add dsh-linux-computer-use
 ```
 
-或下载 Release 附件后，在安装包所在目录执行：
+如使用本地构建的 v0.19.0 安装包或从 [GitHub Releases](https://github.com/mutucun/dsh-Linux-Computer-Use/releases) 下载的插件附件，请在安装包所在目录执行以下命令。
 
 ```sh
-curl -fLO https://github.com/mutucun/dsh-Linux-Computer-Use/releases/download/v0.18.0/dsh-linux-computer-use-0.18.0.tgz
-dsh plugin --profile web add "$PWD/dsh-linux-computer-use-0.18.0.tgz"
+dsh plugin --profile web add "$PWD/dsh-linux-computer-use-0.19.0.tgz"
 ```
 
 也可以在 [dsh-market](https://github.com/dsh-market/dsh-market) 中打开 **Plugins → Discover**，搜索 `dsh-Linux-Computer-Use` 安装。从源码构建可执行 `pnpm install --frozen-lockfile` 和 `pnpm pack --pack-destination .`。
@@ -101,6 +103,8 @@ dsh plugin --profile web add "$PWD/dsh-linux-computer-use-0.18.0.tgz"
 
 ## 工具
 
+下表列出默认保留的 Linux 专用工具。设置 `legacyTools: false` 并重启后，所有 `niri_*` 和 `computer_session_*` 工具都会关闭，包括可选的 `computer_session_wait`。请先确认当前 Agent 预设已启用[官方 CUA 工具](#官方-dsh-cua)。
+
 | 工具 | 用途 |
 | --- | --- |
 | `niri_observe` | 列出窗口、工作区、输出和探测到的协议。 |
@@ -125,9 +129,11 @@ dsh plugin --profile web add "$PWD/dsh-linux-computer-use-0.18.0.tgz"
 
 ## 官方 DSH CUA
 
-在 DSH `0.3.0-rc.4` 及更高版本上，插件还会注册官方 `cua` provider。它通过 DSH 共享的授权和 Agent 生命周期提供 `cua.listApps()`、`cua.getApp()`、`app.getWindows()`、`window.getScreenshot()`、无障碍树和结构化键鼠输入。Linux 适配器把 `getState` 映射为带元素 ID 的 AT-SPI 树，并支持 `listActions`、`invoke`、`performAction`，以及基于截图坐标的点击、滚动和拖拽。旧版 `niri_*` 工具继续保留，已有提示词无需修改。
+从 v0.19.0 起，在支持官方 CUA 预设的宿主上，每个 Agent 的预设决定使用 `cua` 逐次调用、使用 `cua_run_code` 运行持久程序，或不加载这两个工具。持久程序可跨调用复用应用和窗口对象。宿主负责应用授权与运行时隔离。没有官方服务时，插件默认保留 Linux 专用工具。此时若显式关闭专用工具，插件会在启动时报错。
 
-只有宿主提供官方 CUA 服务时才会启用 `cua` 接口。旧版 DSH 继续使用旧工具，v0.8 的包兼容声明目标是 DSH 0.3.0 版本线。
+支持左键双击、长按和双轴滚动。窗口级 `getState` 返回窗口边界和带元素 ID 的控件树。写入控件后请重新读树。参数限制、不同桌面的可用操作和示例见 [CUA 使用说明](docs/cua.md)。
+
+在 DSH `0.4.1-alpha.1` 上，`screencopy` 和 `grim` 的[六轮隔离 niri 验收](docs/testing.md#0190-隔离-niri-验收结果)均通过。设置 `legacyTools: false` 后，`cua_run_code` 成功回传缩放图片，读树后仍能按本地 OCR 识别的图片坐标准确点击按钮。测试通过终端授权，Web 授权弹窗和 KDE Plasma 实机仍待单独验证。
 
 ## 配置
 
@@ -136,7 +142,8 @@ dsh plugin --profile web add "$PWD/dsh-linux-computer-use-0.18.0.tgz"
 ```yaml
 - id: computer-use-archlinux
   config:
-    readOnly: false
+    readOnly: true
+    legacyTools: true
     # pipIndexUrl: https://pypi.tuna.tsinghua.edu.cn/simple
     # pythonCommand: /自定义/解释器/bin/python
 ```

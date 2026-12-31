@@ -194,6 +194,7 @@ export class WaylandDesktop implements Desktop {
     if ((this.protocols.zwlr_virtual_pointer_manager_v1 ?? 0) < 2) throw new Error('Pointer input requires zwlr_virtual_pointer_manager_v1 v2. Try compositor: portal.')
     await this.helper({
       operation: 'pointer', kind: event.kind, button: event.button, axis: event.axis, amount: event.amount,
+      ...(event.holdMs ? { holdMs: event.holdMs } : {}),
       x: event.point.x, y: event.point.y, ...(event.target ? { toX: event.target.x, toY: event.target.y } : {}),
       output: frame.output, transform: frame.transform, width: frame.outputWidth, height: frame.outputHeight,
     }, signal)

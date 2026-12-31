@@ -88,6 +88,22 @@ class InputWorkerTests(unittest.TestCase):
         self.check.assert_called_once()
         self.connect.assert_not_called()
 
+    def test_click_hold_releases_the_button_even_if_interrupted(self):
+        for interrupted in (False, True):
+            # Each exchange binds a new output listener and needs its own name event.
+            if hasattr(self.output, 'named'):
+                del self.output.named
+            device = Mock()
+            self.manager.create_virtual_pointer_with_output.return_value = device
+            with self.subTest(interrupted=interrupted), patch.object(worker.desktop.time, 'sleep') as wait:
+                if interrupted:
+                    wait.side_effect = InterruptedError('cancelled')
+                result = exchange(pointer(holdMs=450))[-1]
+                self.assertEqual(result, {'error': 'failed'} if interrupted else {'id': 1, 'dispatched': True})
+                wait.assert_called_once_with(0.45)
+                self.assertEqual([call.args[1:] for call in device.button.call_args_list], [(272, 1), (272, 0)])
+                device.destroy.assert_called_once()
+
     def test_reuses_the_registry_but_releases_each_output_bound_device(self):
         click, scroll = Mock(), Mock()
         create = self.manager.create_virtual_pointer_with_output

@@ -5,6 +5,7 @@ These settings belong to the `computer-use-archlinux` Cordis entry. `readOnly` c
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `readOnly` | `true` | Reject focus/layout changes and all input; observations remain available |
+| `legacyTools` | `true` | Register the Linux `niri_*` and `computer_session_*` tools. Set to `false` and restart to omit all of them, including `computer_session_wait`. |
 | `desktop` | `auto` | `auto`, `wayland` or `x11`; explicit `x11` avoids Wayland detection |
 | `display` | `$DISPLAY` | X11 display name |
 | `compositor` | `auto` | `auto` detects niri, Sway, Hyprland, a desktop portal or generic Wayland; also accepts `generic` and `portal` |
@@ -37,7 +38,7 @@ These settings belong to the `computer-use-archlinux` Cordis entry. `readOnly` c
 | `maxSnapshots` | `16` | In-memory observation capabilities; oldest evicted first |
 | `snapshotTtlMs` | `30000` | Capability lifetime from observation completion |
 | `liveMaxFrameAgeMs` | `1500` | Maximum live observation age before a fresh check, 50–30000 ms. A missed refresh also triggers a check. |
-| `sessionWaitTool` | `false` | Register `computer_session_wait` for bounded read-only checks. `waitFor` on observe/frame and `expect` on actions remain available by default. |
+| `sessionWaitTool` | `false` | Register `computer_session_wait` for bounded read-only checks when `legacyTools` is enabled. The other Linux tools still accept `waitFor` or `expect` independently of this switch. |
 | `liveAdaptiveRefresh` | `true` | Slow down on unchanged frames and speed up after changes. Set `false` to keep the 500 ms interval. Active reads and actions reset the timer; intermediate batch frames are not saved as attachments. |
 | `maxPendingCalls` | `32` | Running plus queued calls; overflow rejects |
 | `maxTreeNodes` | `256` | Bounded accessibility traversal; result reports truncation |
@@ -60,6 +61,14 @@ The plugin rechecks window geometry and focus for input. Ordinary tools use stor
 
 Native live capture compares the raw frame digest before encoding. Only the same session can reuse its valid attachment. Shared-memory buffers are reused after release. An idle `copy_with_damage` probe leaves the previous timestamp and snapshot unchanged. After three consecutive timeouts the next scheduled refresh copies normally. A stale foreground read, explicit refresh or missed tick requires a fresh copy. Intermediate batch steps wait for a validated frame and skip PNG encoding. The final step always returns an image.
 
-Portal pointer and keyboard notifications use the D-Bus `(oa{sv}iu)` argument signature. On DSH 0.4 hosts the official CUA is installed through an `agents`-injected child context while older hosts without `agents` keep the legacy tools.
+Portal pointer and keyboard notifications use the D-Bus `(oa{sv}iu)` argument signature.
+
+The plugin loads CUA in a child context with `agents` and `userQuestions`. Hosts with `@deepseek-ai/dsh-tool-cua` control exposure through the Agent preset. Select `exposedTool: cua` for individual calls or `exposedTool: cua_run_code` for persistent programs in that preset. A preset without the entry gets neither. The plugin does not install it globally. Older CUA hosts with a shared `ptcRuntime` retain direct calls. With no official CUA services, disabling `legacyTools` produces a startup error. To restore the Linux tools, set `legacyTools: true` and reload the entry. `readOnly` applies to both interfaces.
+
+CUA accessibility reads respect `maxTreeNodes` and `maxTreeDepth`. A new read for the same application replaces the current tree. Re-read after any input, control write, expiry or eviction. Double-clicks send two left clicks, each with a hold of 0–5000 ms. Two-axis scrolling sends the vertical component first. If the second step fails, check state before deciding what to do next.
 
 With `kdeWindows: true` on KDE Plasma Wayland, the portal helper runs a short-lived KWin script only after the user has selected a monitor in the portal dialog. It reports windows on the current virtual desktop and activity that fit entirely within the selected monitor, their focus and geometry, and the cursor position. The selected monitor's geometry and the KWin output must match in logical coordinates; when the origin is absent it is accepted only if KWin has one unambiguous matching screen. KWin window frames are owner-scoped and follow the normal snapshot, focus, read-only and portal-revocation checks. Covered or partly off-screen windows are not captured or sent input; ambiguous geometry, other screens/desktops/activities, or a failed KWin query leave only the shared monitor. `allowedAppIds` prevents portal sharing. CUA `sendKeyEvent` and `toggleMouse` use global AT-SPI events and are refused while this KDE window mode is enabled; complete click, key, text and drag operations remain available.
+
+When KWin exposes `excludeFromCapture`, the window list omits flagged windows and their transient descendants. They still count as obstructions. Older KWin versions may omit this property. Explicit monitor sharing remains subject to the compositor's own masking rules.
+
+The first window crop and any crop after an observed change of target, focus, geometry, occlusion, desktop or activity wait up to about one second for a new sample. Its presentation time in GStreamer pipeline running time must follow the target check. The helper rechecks the target after waiting. A stationary, continuously verified target can reuse an idle frame. A missing or unusable timestamp, an idle stream after a switch, or a revoked grant can prevent a crop. A failed window request never returns a monitor image. Re-observe the target after a redraw and explicitly select the monitor again if the portal session ended. Never replay an acknowledged action to force a refresh.

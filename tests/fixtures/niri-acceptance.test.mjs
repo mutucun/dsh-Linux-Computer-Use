@@ -10,7 +10,8 @@ import { NiriWindows } from '../../dist/windows/niri.js'
 import { WaylandDesktop } from '../../dist/desktops/wayland.js'
 import { countTransport } from '../../dist/helper.js'
 
-async function replay(t, { positioned = false, replace = false, mode = 'screencopy', batch = false, observe = false, keyboard = false } = {}) {
+async function replay(t, { positioned = false, replace = false, mode = 'screencopy', batch = false, observe = false, keyboard = false,
+  providerName = 'niri', capabilities = { desktop: 'wayland', compositor: 'niri' } } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'niri-acceptance-test-'))
   const app = join(root, 'app', 'state.json')
   const verdict = join(root, 'acceptance.json')
@@ -34,7 +35,7 @@ async function replay(t, { positioned = false, replace = false, mode = 'screenco
   const click = async () => { fixture.count++; await publish() }
   let selectAll = false
   const desktop = {
-    name: 'niri', initialize: async () => ({}), transport: () => ({ inventory: 'ipc', capture: mode }),
+    name: 'niri', initialize: async () => capabilities, transport: () => ({ inventory: 'ipc', capture: mode }),
     async state() {
       // The float acknowledgement can still carry the old layout.
       if (delayed && --delayed === 0) layout.tile_pos_in_workspace_view = [20, 10]
@@ -101,7 +102,7 @@ async function replay(t, { positioned = false, replace = false, mode = 'screenco
   })
   await backend.initialize(AbortSignal.timeout(5000))
   const tools = createTools(backend), agent = {}
-  const ctx = { computerUse: { providerName: 'niri' }, tools: { getAll: () => tools,
+  const ctx = { computerUse: { providerName }, tools: { getAll: () => tools,
     async execute({ calls: [call], signal }) {
       const tool = tools.find(item => item.name === call.name)
       const value = await tool.execute(JSON.parse(call.arguments), { agent, signal })
@@ -122,6 +123,17 @@ async function replay(t, { positioned = false, replace = false, mode = 'screenco
 }
 
 for (const mode of ['screencopy', 'grim']) {
+  test(`CUA registration keeps the niri desktop and all action checks on ${mode}`, async t => {
+    const { result, fixture } = await replay(t, { mode, providerName: 'dsh-cua', batch: true, observe: true })
+    assert.equal(result.ok, true, result.steps.at(-1).error)
+    assert.equal(result.provider, 'dsh-cua')
+    assert.equal(result.backend, 'niri')
+    assert.equal(fixture.count, 3)
+    assert.equal(fixture.text, '你好 sway')
+    assert.equal(result.steps.find(s => s.step === 'live-observe').detail.matched, true)
+    assert.equal(result.steps.find(s => s.step === 'live-batch').detail.batchStatus, 'completed')
+  })
+
   test(`region, visible window and postcondition on ${mode} use the selected session`, async t => {
     const { result, fixture } = await replay(t, { mode, observe: true, batch: true })
     assert.equal(result.ok, true, result.steps.at(-1).error)
@@ -149,6 +161,44 @@ for (const mode of ['screencopy', 'grim']) {
     assert.ok(areas.length >= 4 && areas.every(area => area === 'window'))
     assert.equal(fixture.count, 3)
     assert.equal(fixture.text, '你好 sway')
+  })
+}
+
+test('matches the registry and observed backend independently for all five acceptance targets', async () => {
+  const { observeDesktop } = await import('./sway-acceptance.mjs')
+  const targets = ['niri', 'sway', 'generic', 'hyprland', 'x11']
+  for (const expected of targets) {
+    for (const actual of targets) {
+      const capabilities = actual === 'x11' ? { desktop: 'x11', inventory: 'ewmh' } : { desktop: 'wayland', compositor: actual }
+      const tools = { async execute({ calls: [call] }) {
+        assert.equal(call.name, 'niri_observe')
+        return { results: [{ callId: call.id, result: { value: { data: { capabilities } } } }] }
+      } }
+      for (const providerName of [expected, 'dsh-cua', 'other']) {
+        const check = observeDesktop({ tools, computerUse: { providerName } }, expected)
+        if (providerName === 'other') await assert.rejects(check, /provider/)
+        else if (actual !== expected) await assert.rejects(check, /backend|desktop/)
+        else assert.equal((await check).backend, actual)
+      }
+    }
+  }
+})
+
+for (const [label, providerName, capabilities, error] of [
+  ['unrelated provider', 'other', { desktop: 'wayland', compositor: 'niri' }, /provider/],
+  ['wrong Wayland compositor', 'dsh-cua', { desktop: 'wayland', compositor: 'sway' }, /backend/],
+  ['missing compositor', 'dsh-cua', { desktop: 'wayland' }, /backend/],
+  ['wrong platform', 'dsh-cua', { desktop: 'x11', compositor: 'niri' }, /desktop/],
+  ['legacy service with a different backend', 'niri', { desktop: 'wayland', compositor: 'generic' }, /backend/],
+]) {
+  test(`rejects ${label} before any action`, async t => {
+    const { result, actions, areas, fixture } = await replay(t, { providerName, capabilities })
+    assert.equal(result.ok, false)
+    assert.match(result.steps.at(-1).error, error)
+    assert.deepEqual(actions, [])
+    assert.deepEqual(areas, [])
+    assert.equal(fixture.count, 0)
+    assert.equal(fixture.text, '')
   })
 }
 

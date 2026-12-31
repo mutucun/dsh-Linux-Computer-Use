@@ -6,6 +6,7 @@ import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 /** Paths select one local compositor; input is opt-in. */
 export interface Config {
   readOnly: Volatile<boolean>
+  legacyTools: boolean
   desktop: 'auto' | 'wayland' | 'x11'
   display?: string
   xdotoolCommand: string
@@ -60,6 +61,7 @@ const command = (value: string) => s.string().pattern(/\S/u).default(value)
 // second schemastery minor into the profile's pnpm graph.
 export const Config: any = s.object({ // eslint-disable-line @typescript-eslint/no-explicit-any
   readOnly: s.boolean().default(true).volatile(),
+  legacyTools: s.boolean().default(true),
   desktop: s.union(['auto', 'wayland', 'x11'] as const).default('auto'),
   display: s.string(),
   xdotoolCommand: command('xdotool'),

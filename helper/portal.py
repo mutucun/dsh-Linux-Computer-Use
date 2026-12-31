@@ -83,6 +83,19 @@ def pipewire_source(fd, node, serial):
     return source
 
 
+def sample_time(sample):
+    """Map presentation time to the pipeline clock, including the stream segment offset."""
+    from gi.repository import Gst
+    if sample is None:
+        return None
+    segment, buffer = sample.get_segment(), sample.get_buffer()
+    if (segment is None or segment.format != Gst.Format.TIME or buffer is None or
+            buffer.pts == Gst.CLOCK_TIME_NONE):
+        return None
+    stamp = segment.to_running_time(Gst.Format.TIME, buffer.pts)
+    return None if stamp == Gst.CLOCK_TIME_NONE else stamp
+
+
 def crop_filter(sample, region, logical):
     if not isinstance(region, dict) or set(region) != {'x', 'y', 'width', 'height'} or any(type(v) is not int for v in region.values()):
         raise ValueError('Invalid portal crop')
@@ -290,7 +303,7 @@ class Portal:
         sink.set_property('max-buffers', 1)
         sink.set_property('drop', True)
         sink.set_property('sync', False)
-        # We inspect last-sample and intentionally never drain the appsink queue.
+        # Keep last-sample for idle monitors, even when a KWin transition drains the queue.
         sink.set_property('wait-on-eos', False)
         sink.set_property('caps', Gst.Caps.from_string('video/x-raw'))
         self.pipeline.add(source)
@@ -308,6 +321,31 @@ class Portal:
                 return caps.get_value('width'), caps.get_value('height')
             self.check_disconnect(10)
         raise TimeoutError('No frames received from PipeWire')
+
+    def window_sample(self, previous):
+        """Only a continuously verified target may reuse an idle sample on this grant."""
+        from gi.repository import Gst
+        sample = self.sink.get_property('last-sample')
+        stamp = sample_time(sample)
+        start = self.pipeline.get_current_running_time()
+        if start == Gst.CLOCK_TIME_NONE:
+            raise RuntimeError('No clock for a fresh KWin frame; observe again')
+        if previous is not None and stamp is not None and previous <= stamp <= start:
+            return sample, stamp, False
+
+        # Discard the one queued buffer. Arrival alone cannot date an in-flight frame.
+        self.sink.emit('try-pull-sample', 0)
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            self.check_disconnect()
+            self.check()
+            sample = self.sink.emit('try-pull-sample', 20 * Gst.MSECOND)
+            stamp = sample_time(sample)
+            if stamp is not None and start < stamp <= self.pipeline.get_current_running_time() < Gst.CLOCK_TIME_NONE:
+                self.check_disconnect()
+                self.check()
+                return sample, stamp, True
+        raise TimeoutError('No fresh timestamped KWin frame; observe again')
 
     def open(self, enable_input, kde_windows=False):
         if type(enable_input) is not bool or self.session:
@@ -387,6 +425,9 @@ class Portal:
             return V('(oa{sv}udd)', (self.session, {}, self.node, x, y))
 
         kind = request['kind']
+        hold = request.get('holdMs', 0)
+        if type(hold) is not int or not 0 <= hold <= 5000 or (hold and kind != 'click'):
+            raise ValueError('Invalid click holdMs')
         start = position(request['x'], request['y'])
         if kind in ('click', 'drag'):
             button = {'left': 272, 'right': 273, 'middle': 274}[request.get('button', 'left')]
@@ -410,6 +451,11 @@ class Portal:
                     self.check_disconnect()
                     self.check()
                     self.call(RD, 'NotifyPointerMotionAbsolute', end)
+                elif hold:
+                    deadline = time.monotonic() + hold / 1000
+                    while (remaining := deadline - time.monotonic()) > 0:
+                        self.check_disconnect(min(20, max(1, int(remaining * 1000))))
+                        self.check()
         elif kind == 'scroll':
             self.check_disconnect()
             self.check()
@@ -480,7 +526,7 @@ class Portal:
             if operation == 'focus':
                 return dict(dispatched=True)
         if operation == 'capture':
-            sample = self.sink.get_property('last-sample')
+            sample = self.kwin.capture_sample(request) if 'target' in request else self.sink.get_property('last-sample')
             crop = crop_filter(sample, request['region'], (self.width, self.height)) if 'region' in request else ''
             write_png(sample, request['path'], request['maxBytes'], crop)
             self.check()

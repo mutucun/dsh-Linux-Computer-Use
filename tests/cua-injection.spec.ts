@@ -25,7 +25,7 @@ afterEach(async () => {
   }
 })
 
-async function setup(withAgents: boolean) {
+async function setup(withAgents: boolean, settings: Record<string, unknown> = {}) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-cua-inject-'))
   const ctx = new Context(); roots.push({ ctx, root })
   const { config } = await fakeDesktop(root)
@@ -39,7 +39,7 @@ async function setup(withAgents: boolean) {
       host.provide('userQuestions', {})
     } })
   }
-  const provider = ctx.plugin(Provider, config)
+  const provider = ctx.plugin(Provider, { ...config, ...settings })
   return { ctx, provider }
 }
 
@@ -47,6 +47,7 @@ it('installs official CUA with agents injected instead of accessing an undeclare
   const { provider } = await setup(true)
   await provider.await()
   expect(installLinuxCua).toHaveBeenCalledOnce()
+  expect(installLinuxCua).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ presetTools: false }))
   expect(installLinuxCua.mock.calls[0]?.[0].agents.get('agent-1')).toEqual({ id: 'agent-1' })
 })
 
@@ -55,4 +56,19 @@ it('keeps the legacy provider path when the host has no agents service', async (
   await provider.await()
   expect(installLinuxCua).not.toHaveBeenCalled()
   expect(ctx.computerUse.providerName).toBeDefined()
+  expect(ctx.tools.schemas()).toHaveLength(10)
+})
+
+it('can omit every Linux-specific tool while keeping the official provider', async () => {
+  const { ctx, provider } = await setup(true, { legacyTools: false, sessionWaitTool: true })
+  await provider.await()
+  expect(installLinuxCua).toHaveBeenCalledOnce()
+  expect(ctx.tools.schemas()).toEqual([])
+})
+
+it('never exposes legacy tools as a fallback when the operator disabled them', async () => {
+  const { ctx, provider } = await setup(false, { legacyTools: false })
+  await expect(provider.await().then(() => undefined)).rejects.toThrow(/legacyTools/)
+  expect(ctx.computerUse.providerName).toBeUndefined()
+  expect(ctx.tools.schemas()).toEqual([])
 })

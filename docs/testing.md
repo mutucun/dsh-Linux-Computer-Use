@@ -10,6 +10,79 @@ TypeScript 测试使用 DSH `0.2.2-rc.5` 的真实 Cordis 组合、原生工具�
 
 v0.11.2 用模拟时钟检验空闲释放、静止画面续期、跨工具快照失效、采集失败恢复与繁忙跳帧。模拟 Portal 进程记录授权请求，撤销共享后应只有最初的一次 `open`。Python 的 `acceptance_test.py` 单独检查验收判定和嵌套 niri 环境的套接字选择，实际桌面流程需要另行运行。
 
+### 0.19.0 官方 CUA 验证
+
+在源码根目录运行常规无界面检查。另备已有的 Linux DSH `0.4.1-alpha.1` 安装目录，令 `DSH_HOST_ROOT` 指向能解析该宿主 `@deepseek-ai/dsh-cua` 与 `@deepseek-ai/dsh-tool-cua` 的目录。需要 Node.js 24 或以上、宿主本地文件系统和进程服务，以及可用的只读沙箱。
+
+```bash
+unset DISPLAY WAYLAND_DISPLAY NIRI_SOCKET SWAYSOCK DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS
+export PYTHONDONTWRITEBYTECODE=1
+pnpm build
+node --test tests/fixtures/niri-acceptance.test.mjs
+node tests/fixtures/cua-host.mjs "${DSH_HOST_ROOT:?Set DSH_HOST_ROOT to the installed DSH root}"
+```
+
+最后一条命令可再传入解包后的 `package` 目录来测试成品。测试只将插件声明的宿主依赖解析到指定发行库。它使用官方 Cordis、预设和 Node 程序运行时，模拟应用授权与外部桌面命令，检查不挂载、`cua`、`cua_run_code`、只读限制、跨调用窗口对象、跨 Agent 隔离、拒绝授权、重置与卸载。应看到 `persistent objects, consent, geometry, isolation, reset and unload passed`。旧版开发依赖用于 CUA 协议、对象 API 和注册测试，未覆盖完整旧宿主启动。
+
+### 0.19.0 隔离 niri 验收结果
+
+2026-12-31 在 Arch Linux、DSH `0.4.1-alpha.1` 上完成六轮手动图形验收。每轮使用独立的 niri 会话、临时 profile 和 GTK 测试窗口。每次安装的 84 个文件均与受测的 0.19.0 候选包逐字节一致。表中数字为各轮通过的步骤数，合计 64/64。随后仅更新发布文档，未改变运行代码。
+
+| 验收内容 | screencopy | grim | 应用最终状态 |
+| --- | ---: | ---: | --- |
+| Linux 专用工具、键盘、批处理、区域观察 | 19/19 | 19/19 | `你好 sway`，计数 3 |
+| 官方持久程序、控件操作、过期引用、连续两次左击 | 7/7 | 7/7 | `你好 CUA`，计数 3 |
+| 官方图片附件、读树后按截图像素单击 | 6/6 | 6/6 | `你好 CUA`，计数 1 |
+
+专用工具验收中两路均完成三步移动批次，未观察到丢帧或回退。官方程序验收使用 `legacyTools: false` 和 `sessionWaitTool: true`，桌面工具列表只有 `cua_run_code`。应用授权通过终端确认。每次写入控件后，旧树引用均被拒绝。
+
+图片测试通过 `win.getScreenshot()` 获取图片并用 `inspect(shot)` 回传附件。离线测试适配器将长边上限设为逻辑窗口长边的 75%。两路均将 934×1019 的窗口映射到 700×764 的图片。本地 Tesseract OCR 从附件识别到 `Increment counter`，中心点为 (350, 65)。读树后调用 `win.click([350, 65])`，GTK 记录的最后一次指针移动位置约为 (467, 86.69)，按钮中心为 (467, 87)。两轮均只触发一次计数。有关尺寸及落点是这两次测试的观测值，其他窗口应使用本次返回的图片坐标。
+
+本次未使用外部视觉模型。图形验收确认了两次左击生效，应用特有的双击手势仍需按应用验证。Web 原生授权弹窗与 KDE Plasma 6 实机验收仍为 ⏳。下方是补充的交互式 Web 验收方法。
+
+### 0.19.0 手动验收
+
+**前置条件**　在 Arch Linux 上使用可丢弃的 niri 或 Sway 图形会话和新的终端，保留桌面环境变量。准备 Node.js 24+、带官方 `tool-cua` 预设的 DSH、可用的测试模型、GTK 3、AT-SPI、`python-gobject`、`grim`、`wtype` 和能导入 `wayland`、`gi`、`cairo` 的助手解释器。下方示例假定 `python3` 已满足要求。将安装包放在解压后的源码根目录，或调整 `pkg` 路径。
+
+**启动**　在源码根目录运行以下命令，使用新的临时 DSH 目录。测试模型只在该目录配置。下方命令不会打开浏览器，请自行访问启动日志里的本机地址。
+
+```bash
+pkg="$PWD/dsh-linux-computer-use-0.19.0.tgz"
+test -f "$pkg" && command -v dsh grim wtype
+python3 -c 'import gi, wayland, cairo'
+test_root=$(mktemp -d)
+export DSH_HOME="$test_root/dsh"
+dsh plugin --profile web add --ignore-scripts "$pkg"
+python3 -B tests/fixtures/desktop.py "$test_root" &
+run_cua_check() {
+  printf '%s\n' '- id: computer-use-archlinux' '  config:' '    autoProvision: false' \
+    '    pythonCommand: python3' "    readOnly: $1" "    legacyTools: $2" \
+    '    sessionWaitTool: true' > "$test_root/cua.yml"
+  dsh --profile web --patch "$test_root/cua.yml" --no-open --host 127.0.0.1 --port 0
+}
+run_cua_check true false
+```
+
+**操作与期望结果**　每次切换启动参数前，先在同一终端按 Ctrl+C 结束测试宿主。测试时只给 `DSH Niri Fixture` 和第 4 步的临时编辑器授权。
+
+1. 保持只读。分别用预设配置 `exposedTool: cua`、`exposedTool: cua_run_code` 和不加载 `tool-cua` 的 Agent 新建会话。三者应分别只看到对应的官方桌面工具或看不到桌面工具。`niri_*` 与 `computer_session_*` 均应消失，包括可选的等待工具。执行 `run_cua_check true true` 重启后，专用工具应恢复，等待工具也应出现。
+2. 在程序预设中分两次运行 [CUA 示例](cua.md#工具选择)。第二次应读到 `Fixture text` 和 `Increment counter`。另一新 Agent 执行 `inspect(typeof win)` 应为 `undefined`。拒绝新会话的测试应用授权，确认选择应用失败。原会话执行 `await win.click([500, 500], { normalized: true })` 应提示只读，计数不变。
+3. 运行 `run_cua_check false false`，重新选择测试窗口并聚焦。让 Agent 执行 `inspect(await win.getScreenshot())` 并记录按钮中心的图像像素坐标。读一次控件树后，按原坐标单击，计数应增加一次。手动调整窗口大小并重读控件树，旧像素坐标应触发 `SCREENSHOT_REQUIRED`。重新截图后才继续。
+4. 在新图上对按钮中心分别执行 `await win.click([x, y], { clickCount: 2 })` 和 `await win.click([x, y], { holdMs: 450 })`，将 `x, y` 换成新读数。记录两次点击的实际响应，长按应延迟释放且没有残留按下状态。桌面识别双击受时间阈值影响。`moveBy: true`、带 `modifiers` 的点击和 HTML 粘贴都应报错且界面不变。另用临时编辑器测试双轴滚动，关闭自动换行，放入足够多的宽行并滚动到中间。先将 `win` 更新为已授权的编辑器窗口并读取窗口状态，再执行 `await win.scroll({ x: 500, y: 500, normalized: true, deltaLinesX: 1, deltaLinesY: -2 })`，视口应同时向左和向下移动。
+5. 回到测试应用，重新获取窗口与控件树，按 `Fixture text` 本次返回的元素 ID 调用 `setValue`。沿用旧树执行 `selectText` 应报快照失效，重读后用新 ID 选择唯一文本应成功。若出现第一步已确认的错误，先观察当前状态，避免重复点击。
+
+**排查与反馈**　缺工具时核对宿主版本、预设的 `tool-cua` 条目及两个开关。没有控件时检查总线与助手解释器。落点异常时核对焦点、窗口尺寸、显示器缩放和最新图像尺寸。请回传失败步骤、版本、预设选择、两个开关、错误码和脱敏后的日志末段。只需记录测试窗口的计数、尺寸或控件名，勿发送完整环境变量、授权内容或其他应用数据。
+
+```bash
+node --version
+dsh --version
+command -v niri sway grim wtype python3
+python3 -c 'import gi, wayland, cairo'
+gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus --method org.freedesktop.DBus.Peer.Ping
+```
+
+**恢复**　按 Ctrl+C 停止测试宿主，关闭测试窗口与本次终端。另开终端启动原 profile 即可。保留当前版本时，`readOnly: true` 关闭输入，`legacyTools: true` 恢复专用工具。
+
 ### 0.18.0 KDE/KWin 窗口适配
 
 无界面回归：
@@ -21,7 +94,9 @@ pnpm test:helper
 
 新增用例覆盖 `kdeWindows` 默认关闭、授权前不查询 KWin、显式选屏与所有者隔离、重新选屏、授权撤销、焦点/几何/遮挡/桌面变化、负坐标和 1600×1067 逻辑 / 2160×1440 实际像素的缩放裁剪、CUA 双通道与真实 PNG 尺寸、全局 AT-SPI 拒绝，以及私有总线上 KWin 脚本的加载、单独运行和卸载。`node --test tests/fixtures/niri-acceptance.test.mjs` 的 9 项既有回放保持不变。
 
-真实 KDE Plasma 6 Wayland 的手动验收仍为 ⏳，需要 KWin scripting、`xdg-desktop-portal-kde`、`python-gobject`、GStreamer/PipeWire 和一个可丢弃的 KDE 会话。安装本候选包后，在独立的 DSH profile 中配置：
+可从仓库顶层运行 `python3 -B -m unittest discover -s tests -p 'portal_test.py'`。私有总线测试用可控的 GStreamer 视频源验证停止出帧、过期或缺失时间戳、未来时间戳、恢复出帧、静态复用、遮挡解除和等待期间的焦点或授权变化。排除采集的窗口及嵌套临时子窗不得成为目标，但应继续遮挡后方窗口。所有失败裁剪均检查没有输出文件。
+
+真实 KDE Plasma 6 Wayland 的手动验收仍为 ⏳，需要 KWin scripting、`xdg-desktop-portal-kde`、`python-gobject`、GStreamer/PipeWire 和一个可丢弃的 KDE 会话。安装待测版本后，在独立的 DSH profile 中使用以下配置。
 
 ```yaml
 - id: computer-use-archlinux
@@ -35,6 +110,8 @@ pnpm test:helper
 3. 聚焦一个未遮挡的 KWin 窗口并截图；`niri_capture` 的窗口图片应匹配该窗口区域，`niri_input` 的点击、文字和快捷键应落在该窗口。覆盖该窗口、切换焦点或切换桌面后，旧的 `snapshotId`/实时帧必须被拒绝；`niri_capture` 不得返回被遮挡窗口的可见屏幕内容。
 4. 在有 1600×1067 逻辑 / 2160×1440 物理缩放的 KDE 显示器上重复截图与点击，确认物理图片尺寸、逻辑 `bounds` 和实际落点一致。选中非主显示器时也应使用正确局部坐标。
 5. 在 `readOnly: false` 下撤销 portal 共享或关闭 DSH；旧快照应拒绝，后台刷新不得再次弹出授权对话框。CUA 中 `listWindows`/`screenshot` 应使用逻辑 `bounds` 和实际 PNG 像素；`sendKeyEvent`/`toggleMouse` 应明确拒绝，`click`/`typeText`/`drag` 仅在聚焦且无遮挡的目标上工作。
+6. 使用两扇标记不同、内容可公开的窗口，交替聚焦并立即请求新目标窗口的第一帧。在静止、持续变化和刚解除遮挡时重复。只应返回当前目标或明确的重新观察提示。若提示缺少新帧，让窗口重绘后重新观察，必要时显式重新选屏。不要重放已发出的输入。
+7. 在能设置 `excludeFromCapture` 的 KWin 版本上验证排除标记及临时子窗。二者均应从窗口目标清单消失，遮挡其他窗口时，后者也不得被裁剪。旧版缺少该属性时记录版本及缺失情况。
 
 失败时请回传 Plasma/KWin 版本、KScreen 输出几何与缩放、所选显示器、失败工具、错误文字、相关 `acceptance`/DSH 日志脱敏末段，以及窗口是否最小化、被遮挡或位于其他虚拟桌面/活动。不要发送无关窗口标题、令牌或私人路径。
 

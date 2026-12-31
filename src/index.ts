@@ -1,4 +1,5 @@
 /** Compositor selection, session environment and provider activation. */
+import { createRequire } from 'node:module'
 import { isAbsolute } from 'node:path'
 import type { Context, Fiber } from '@deepseek-ai/cordis'
 import LocalSubprocess from '@deepseek-ai/dsh-subprocess-local'
@@ -29,6 +30,22 @@ export { Config } from './config.ts'
 export const name = 'niri'
 /** Screenshots are durable from the first activation, not optional base64 fallbacks. */
 export const inject = ['computerUse', 'tools', 'attachments', 'systemPrompt']
+
+// Only declared peers may be visible from the profile. Check for the preset plugin
+// alongside the resolved Host CUA peer, without loading or mounting it globally.
+function cuaMode(ctx: Context): 'preset' | 'raw' | undefined {
+  if (ctx.get('agents') === undefined || ctx.get('userQuestions') === undefined) return
+  let entry: string | undefined
+  try {
+    entry = import.meta.resolve('@deepseek-ai/dsh-cua')
+    createRequire(entry).resolve('@deepseek-ai/dsh-tool-cua')
+    return 'preset'
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code !== 'ERR_MODULE_NOT_FOUND' && code !== 'MODULE_NOT_FOUND') throw error
+    return entry && ctx.get('ptcRuntime') !== undefined ? 'raw' : undefined
+  }
+}
 
 /** Explicit deployment settings take precedence over a nested display. */
 export function detectDesktop(config: Config, env: NodeJS.ProcessEnv): 'wayland' | 'x11' {
@@ -152,9 +169,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     lifetime.abort(new Error('Computer-use provider unloaded'))
     return child?.dispose()
   }, { global: true })
+  // Modern CUA owns a private runtime. A shared ptcRuntime is only required by older hosts.
+  const mode = cuaMode(ctx)
+  if (!mode && !config.legacyTools) {
+    throw new Error('Official CUA is unavailable. Enable legacyTools or load the required Host services.')
+  }
   ctx.effect(function* () {
-    const officialCuaAvailable = ctx.get('agents') !== undefined && ctx.get('ptcRuntime') !== undefined && ctx.get('userQuestions') !== undefined
-    if (!officialCuaAvailable) yield ctx.computerUse.register((desktopKind === 'x11' ? 'x11' : compositor) as Parameters<Context['computerUse']['register']>[0])
+    if (!mode) yield ctx.computerUse.register((desktopKind === 'x11' ? 'x11' : compositor) as Parameters<Context['computerUse']['register']>[0])
     child = ctx.plugin({ name: 'computer-use-session', inject, async apply(inner: Context) {
       inner.on('internal/plugin', fiber => {
         if (fiber === inner.fiber && fiber.uid === null) lifetime.abort(new Error('Computer-use provider unloaded'))
@@ -179,18 +200,18 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         signal.throwIfAborted()
         // The official CUA surface exists only in DSH 0.3+. Keep the legacy
         // provider usable on older DSH releases by loading it lazily.
-        if (officialCuaAvailable && inner.get('agents') !== undefined && inner.get('ptcRuntime') !== undefined && inner.get('userQuestions') !== undefined) {
+        if (mode) {
           const { installLinuxCua } = await import('./cua-linux.ts')
           // DSH 0.4 CUA reads ctx.agents from its callbacks. Keep the outer
           // inject list compatible with older hosts that have no agents
           // service by installing CUA in a child that injects agents.
-          const cua = inner.inject(['agents'], async cuaContext => {
-            await installLinuxCua(cuaContext, { backend: activeBackend, config })
+          const cua = inner.inject(['agents', 'userQuestions'], async cuaContext => {
+            await installLinuxCua(cuaContext, { backend: activeBackend, config, presetTools: mode === 'preset' })
           })
           await cua.await()
         }
-        for (const definition of createTools(backend)) {
-          inner.effect(() => inner.tools.register(definition))
+        if (config.legacyTools) {
+          for (const definition of createTools(backend)) inner.effect(() => inner.tools.register(definition))
         }
       } catch (error) {
         if (!lifetime.signal.aborted) throw error

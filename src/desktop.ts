@@ -10,6 +10,8 @@ export interface PointerEvent {
   point: { x: number; y: number }
   target?: { x: number; y: number } | undefined
   amount?: number | undefined
+  /** Requested delay between a CUA press and its matching release. */
+  holdMs?: number
 }
 
 /** Optional native transport hints for a live capture. Never used for input authority. */

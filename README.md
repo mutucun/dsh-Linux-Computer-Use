@@ -9,9 +9,12 @@ English · [简体中文](README.zh.md)
 
 > **Let DeepSeek Harness see and control your Linux desktop — niri, Sway, Hyprland, generic Wayland, X11 and xdg-desktop-portal in one plugin.**
 
+> [!IMPORTANT]
+> If DeepSeek Harness releases an official Computer Use plugin for Linux, this plugin will no longer be maintained.
+
 ![Feature overview: observe, act, six desktop paths, official DSH cua provider](assets/demo.gif)
 
-A native Linux Computer Use provider for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). v0.8 registers the official `cua` provider on DSH `0.3.0-rc.4` and newer while keeping the legacy `niri_*` tools. It captures screenshots, clicks, types (including CJK), scrolls, drags and reads AT-SPI accessibility trees across native Wayland, generic Wayland, X11 and xdg-desktop-portal adapters. Read-only by default; input is opt-in. See [CUA architecture](docs/cua.md) and [verification status](docs/testing.md).
+This community plugin connects Linux desktops to the official Computer Use (CUA) API in [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). It captures screenshots, clicks, types (including CJK), scrolls, drags and reads AT-SPI accessibility trees. It starts in read-only mode. See [CUA architecture](docs/cua.md) and [verification status](docs/testing.md).
 
 ## Why this plugin
 
@@ -29,7 +32,7 @@ A native Linux Computer Use provider for [DeepSeek Harness](https://github.com/d
 - **One plugin, six desktop paths.** `compositor: auto` detects niri, Sway and Hyprland first, then GNOME/KDE portals, then generic Wayland.
 - **Official DSH CUA provider.** `cua.listApps()`, `getApp()`, `getWindows()`, `getScreenshot()`, accessibility trees and typed input share DSH's authorization and Agent lifecycle.
 - **Safety by default.** Read-only until you opt in, input requires a fresh foreground screenshot, and each `snapshotId` is single-use.
-- **Test coverage.** The standard checks include 231 TypeScript tests and 73 Python tests. Separate acceptance scripts cover niri, Sway, generic Wayland, Hyprland and X11.
+- **Test coverage.** The standard checks run headless TypeScript and Python tests. Separate scripts cover the official CUA host, niri, Sway, generic Wayland, Hyprland and X11.
 - **MIT, with upstream credit.** The niri foundation comes from [stevessr/dsh-niri](https://github.com/stevessr/dsh-niri/tree/2fa34ea7b97059b10c115b4a69194d5c53b9d2f2) under the MIT license.
 
 ## Install
@@ -50,7 +53,7 @@ niri reuses a read-only IPC connection and its event stream. With `pycairo` avai
 
 In v0.17.0, `waylandKeyboard: persistent` opts into short printable ASCII text, keys and shortcuts through the persistent input worker's virtual keyboard. Non-ASCII or long text, a custom `wtypeCommand` and unsupported keys keep the `wtype` path before dispatch; a dispatched key is never replayed after a failure. Shared-memory mappings are reused only after the compositor's `wl_buffer.release`, with retained mappings capped at 128 MiB in total.
 
-In v0.18.0, KDE Plasma Wayland gains the opt-in `kdeWindows: true` setting. Only after the user selects a monitor through the portal does it query KWin for the current desktop's windows that fit entirely inside that monitor, along with focus and cursor position. Window-level region capture, focus and guarded input are supported. Other monitors or virtual desktops, covered or minimized windows and ambiguous geometry are not guessed; the default `false` keeps the previous behavior. See [configuration](docs/configuration.md).
+In v0.18.0, KDE Plasma Wayland gains the opt-in `kdeWindows: true` setting. After portal consent, the plugin queries KWin for windows on the current desktop fully inside the selected monitor, along with focus and cursor position. It omits windows marked as excluded from capture and their transient children. Window capture and input require a focused, unobstructed target. On first capture or after an observed target change, a window crop requires a fresh, timestamped frame. The default `false` keeps the existing monitor behavior. See [configuration](docs/configuration.md).
 
 X11 needs `xdotool`, ImageMagick `import` and `xrandr`. GNOME, KDE and Wayland desktops without wlroots input protocols use `xdg-desktop-portal`, PipeWire, GStreamer and `python-gobject`. The first portal capture or input request opens a system consent dialog.
 
@@ -64,11 +67,10 @@ Install from npm:
 dsh plugin --profile web add dsh-linux-computer-use
 ```
 
-Or download the release tarball and install it from the directory that contains it:
+To install a local v0.19.0 build or an archive from [GitHub Releases](https://github.com/mutucun/dsh-Linux-Computer-Use/releases), run this command in the directory containing the plugin tarball.
 
 ```sh
-curl -fLO https://github.com/mutucun/dsh-Linux-Computer-Use/releases/download/v0.18.0/dsh-linux-computer-use-0.18.0.tgz
-dsh plugin --profile web add "$PWD/dsh-linux-computer-use-0.18.0.tgz"
+dsh plugin --profile web add "$PWD/dsh-linux-computer-use-0.19.0.tgz"
 ```
 
 You can also install it from [dsh-market](https://github.com/dsh-market/dsh-market): open **Plugins → Discover** and search for `dsh-Linux-Computer-Use`. To build the tarball from source, run `pnpm install --frozen-lockfile` and `pnpm pack --pack-destination .`.
@@ -101,6 +103,8 @@ Restart the profile in the current desktop session. `pythonCommand` defaults to 
 
 ## Tools
 
+The Linux tools below are enabled by default. Set `legacyTools: false` and restart to disable all `niri_*` and `computer_session_*` tools, including the optional `computer_session_wait`. First check that the Agent preset enables an [official CUA tool](#official-dsh-cua).
+
 | Tool | Use |
 | --- | --- |
 | `niri_observe` | List windows, workspaces, outputs and detected protocols. |
@@ -125,9 +129,11 @@ Use `computer_session_start` to open an Agent-owned session, `computer_session_f
 
 ## Official DSH CUA
 
-On DSH `0.3.0-rc.4` or newer, the plugin also registers the official `cua` provider. It exposes `cua.listApps()`, `cua.getApp()`, `app.getWindows()`, `window.getScreenshot()`, accessibility trees and typed input through DSH's shared authorization and Agent lifecycle. The Linux adapter maps `getState` to an AT-SPI tree with element ids and supports `listActions`, `invoke` and `performAction`, plus screenshot-coordinate click, scroll and drag. The legacy `niri_*` tools remain available for existing prompts.
+Starting with v0.19.0, hosts with CUA presets let each Agent use `cua` for individual calls, `cua_run_code` for persistent programs, or neither. Programs can reuse application and window objects across calls. DSH handles consent and runtime isolation. If the host lacks CUA services, the Linux tools remain available by default. Disabling those tools on such a host produces a startup error.
 
-The official CUA surface is enabled only when the host provides the DSH CUA services. Older DSH versions continue to use the legacy tools, while v0.8's package compatibility declaration targets the 0.3.0 release line.
+The adapter supports left double-clicks, held clicks and two-axis scrolling. Window-level `getState` reports bounds and an AT-SPI tree with element IDs. Read the tree again after writing to a control. See [CUA usage](docs/cua.md) for examples and desktop-specific limits.
+
+On DSH `0.4.1-alpha.1`, six [isolated niri runs](docs/testing.md#0190-隔离-niri-验收结果) passed with `screencopy` and `grim`. With `legacyTools: false`, `cua_run_code` returned a resized screenshot and clicked the button located by local OCR after another tree read. These tests used terminal consent. The Web approval dialog and KDE Plasma session still require separate checks.
 
 ## Configuration
 
@@ -136,7 +142,8 @@ No configuration is required by default. To change behavior, add the following e
 ```yaml
 - id: computer-use-archlinux
   config:
-    readOnly: false
+    readOnly: true
+    legacyTools: true
     # pipIndexUrl: https://pypi.tuna.tsinghua.edu.cn/simple
     # pythonCommand: /custom/interpreter/bin/python
 ```

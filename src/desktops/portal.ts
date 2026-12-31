@@ -233,6 +233,7 @@ export class PortalDesktop implements Desktop {
   }
   pointer(event: PointerEvent, frame: Frame, signal: AbortSignal) {
     return this.send('pointer', { operation: 'pointer', kind: event.kind, button: event.button, axis: event.axis,
+      ...(event.holdMs ? { holdMs: event.holdMs } : {}),
       amount: event.amount, ...event.point, toX: event.target?.x, toY: event.target?.y }, signal, frame)
   }
   type(text: string, signal: AbortSignal, frame: Frame) { return this.send('keyboard', { operation: 'type', text }, signal, frame) }

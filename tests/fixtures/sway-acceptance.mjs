@@ -67,10 +67,24 @@ async function prepareNiriWindow(ctx, fixture, focused) {
   }
 }
 
+/** Check the actual desktop before any focus, capture or input. CUA owns the registry on newer hosts. */
+export async function observeDesktop(ctx, expectedBackend) {
+  const registered = ctx.computerUse.providerName
+  if (registered !== 'dsh-cua') assert.equal(registered, expectedBackend, `expected ${expectedBackend} provider`)
+  const observe = await call(ctx, 'niri_observe', {})
+  const { desktop, compositor } = observe.capabilities ?? {}
+  const platform = expectedBackend === 'x11' ? 'x11' : 'wayland'
+  assert.equal(desktop, platform, `expected ${platform} desktop`)
+  const backend = desktop === 'x11' ? desktop : compositor
+  assert.equal(backend, expectedBackend, `expected ${expectedBackend} backend`)
+  return { observe, backend }
+}
+
 export async function apply(ctx) {
   const steps = []
+  let backend
   const record = (step, detail) => steps.push({ step, ok: true, detail })
-  const save = ok => writeFileSync(`${root}/acceptance.json`, JSON.stringify({ ok, provider: ctx.computerUse.providerName, steps }, null, 2))
+  const save = ok => writeFileSync(`${root}/acceptance.json`, JSON.stringify({ ok, provider: ctx.computerUse.providerName, backend, steps }, null, 2))
   try {
     for (let left = 300; ; left--) {
       const tools = ctx.tools.getAll?.() ?? ctx.tools.schemas()
@@ -80,15 +94,16 @@ export async function apply(ctx) {
       await delay(100)
     }
     const provider = process.env.SWAY_ACCEPTANCE_PROVIDER ?? 'sway'
-    assert.equal(ctx.computerUse.providerName, provider, `expected ${provider} provider`)
     const generic = provider === 'generic'
-    const observe = await call(ctx, 'niri_observe', {})
+    const checked = await observeDesktop(ctx, provider)
+    const { observe } = checked
+    backend = checked.backend
     const outputs = Object.keys(observe.outputs)
     assert(outputs.length > 0, 'no outputs')
     const inventory = observe.capabilities?.inventory
     if (process.env.SWAY_ACCEPTANCE_MANAGED === '1') assert.equal(inventory, 'ewmh', 'expected EWMH inventory')
     const geometry = provider === 'niri' ? outputs.map(name => observe.outputs[name].logical) : undefined
-    record('observe', { provider, outputs, windows: observe.windows.length, inventory, geometry })
+    record('observe', { provider: ctx.computerUse.providerName, backend, outputs, windows: observe.windows.length, inventory, geometry })
 
     const fixture = readState()
     const matches = observe.windows.filter(item => item.title === 'DSH Niri Fixture')

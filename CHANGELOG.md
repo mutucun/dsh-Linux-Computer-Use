@@ -2,8 +2,18 @@
 
 按版本倒序。每版都经过 `pnpm typecheck`、`pnpm lint`、`pnpm test`、`pnpm test:helper`。
 
+## 0.19.0
+
+- 支持由 Agent 预设选择官方 `cua` 或 `cua_run_code`，也可不挂载。`cua_run_code` 使用官方独立运行时，可跨调用保存应用和窗口对象。
+- 新增 `legacyTools`，默认 `true`。关闭时不注册 `niri_*`、`computer_session_*` 及可选等待工具。默认只读保持不变。
+- 修复左键双击、按住时间和水平滚动量丢失的问题。第二步前复核目标并检查取消与只读状态。对不支持的位移、指针修饰键、元素坐标、HTML 和扩展树选项返回明确错误。
+- 窗口级 `getState` 返回选中窗口的真实边界，按单次请求和部署上限限制控件遍历。控件操作与后端共用归属、有效期、淘汰和写入失效检查。修正 `getActionSchema` 返回值和无障碍能力列表。
+- 中英文 README 补充维护计划。如果 DeepSeek Harness 官方发布 Linux 版 Computer Use 插件，本插件将不再维护。
+- 验收脚本分别校验 CUA 服务名和实际桌面类型，保留旧宿主的判定。`screencopy` 与 `grim` 共六轮 64 步通过，详见[隔离 niri 验收结果](docs/testing.md#0190-隔离-niri-验收结果)。
+
 ## 0.18.0
 
+- KWin 明确排除采集的窗口及临时子窗不再列为目标，遮挡判定仍保留。首次窗口裁剪或检测到目标变化后等待时间戳有效的新帧，并在等待结束时重新核实目标。超时不返回窗口图像。
 - 在 KDE Plasma Wayland 增加可选的 `kdeWindows: true`（默认 `false`）：用户在 portal 对话框选定显示器并授权后，才通过 KWin D-Bus 查询当前桌面、完整位于所选显示器的窗口、焦点和光标；支持窗口级截图、焦点切换和受限输入。
 - KWin 窗口只属于当前门户授权 Agent；默认不枚举窗口，不启动时探测，不缓存窗口状态用于输入授权。快照与实时帧绑定门户会话、显示器/桌面/活动、几何、焦点和遮挡状态，撤销、重新选屏、遮挡或歧义时拒绝旧操作并保留整屏行为。
 - 复用现有 GStreamer 区域裁剪与逻辑坐标换算；CUA 截图使用实际 PNG 像素尺寸，KWin 窗口模式下拒绝未绑定窗口的全局 AT-SPI `sendKeyEvent`/`toggleMouse`。保留既有 niri/Sway/Hyprland/generic/X11/Portal 路径。

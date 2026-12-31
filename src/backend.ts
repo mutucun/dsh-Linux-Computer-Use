@@ -8,7 +8,7 @@ import type { Commands } from './commands.ts'
 import { DesktopQueue } from './commands.ts'
 import { frameFor, mapPoint, type DesktopState, type Frame, type Region } from './state.ts'
 import { allowedWindows, type WindowRequest } from './windows.ts'
-import type { CaptureHint, Desktop, LiveSample } from './desktop.ts'
+import type { CaptureHint, Desktop, LiveSample, PointerEvent } from './desktop.ts'
 import { targetId } from './windows/generic.ts'
 import { LiveSessionManager, type FrameTimings } from './live-session.ts'
 import type { TransportCounts } from './helper.ts'
@@ -23,6 +23,10 @@ const Tree = z.object({ nodes: z.array(AccessibleNode), truncated: z.boolean() }
 const AccessibleIdentity = z.object({ pid: z.number().int().positive(), title: z.string().min(1) })
 const AccessibleList = z.object({ targets: z.array(AccessibleIdentity) })
 type SemanticTarget = { id: number; pid: number; title: string; fingerprint?: string }
+type TreeRef = { id: z.infer<typeof SnapshotId>; path: number[]; owner: object | undefined }
+type TreeOptions = { observed: DesktopState; maxElements?: number; maxDepth?: number }
+// Extra fields are private to the validated CUA channel. Ordinary tool schemas stay unchanged.
+type DesktopInput = z.infer<typeof Input> & { clickCount?: 1 | 2; holdMs?: number; horizontalAmount?: number }
 type Observation = {
   data: { snapshotId: z.infer<typeof SnapshotId>; windowId: number; area: Frame['area']; output: string;
     width: number; height: number; coordinates: 'stored-image-pixels'; region?: Region; changedRegions?: Region[] }
@@ -81,6 +85,8 @@ export class DesktopBackend {
     this.live = new LiveSessionManager(this)
   }
   get configForLive() { return this.config }
+  /** CUA window handles can address AT-SPI only on desktops sharing the same target IDs. */
+  get windowAccessibility() { return this.config.accessibility && !this.independentAccessibility() }
 
   watchChanges(notify: () => void, windowId?: number): () => void {
     return this.desktop.watchChanges?.(notify, windowId) ?? (() => {})
@@ -291,7 +297,7 @@ export class DesktopBackend {
    * @param signal - invocation cancellation.
    * @returns dispatch acknowledgement; applications must still be observed for success.
    */
-  async input(id: z.infer<typeof SnapshotId>, action: z.infer<typeof Input>, owner: object | undefined, signal: AbortSignal) {
+  async input(id: z.infer<typeof SnapshotId>, action: DesktopInput, owner: object | undefined, signal: AbortSignal) {
     this.writable()
     const snapshot = await this.current(id, owner, signal)
     if (snapshot.kind !== 'image') throw new Error('Input requires a screenshot snapshotId')
@@ -317,16 +323,33 @@ export class DesktopBackend {
       point = mapPoint(snapshot.frame, snapshot.image, action.x, action.y)
       if (action.kind === 'drag') target = mapPoint(snapshot.frame, snapshot.image, action.toX!, action.toY!)
     }
+    signal.throwIfAborted()
     this.writable()
     this.snapshots.clear() // Failed or partial input also invalidates earlier capabilities.
     if (sendPrepared) await sendPrepared()
     else if (action.kind === 'text') await this.desktop.type(action.text, signal, snapshot.frame)
     else if (action.kind === 'key') await this.desktop.key(action.key, action.modifiers, signal, snapshot.frame)
     else {
-      await this.desktop.pointer({
+      const event: PointerEvent = {
         kind: action.kind, button: action.button, axis: action.axis, amount: action.amount,
-        point: point!, ...(target ? { target } : {}),
-      }, snapshot.frame, signal)
+        point: point!, ...(target ? { target } : {}), ...(action.holdMs ? { holdMs: action.holdMs } : {}),
+      }
+      await this.desktop.pointer(event, snapshot.frame, signal)
+      const second = action.kind === 'click' && action.clickCount === 2 ? event
+        : action.kind === 'scroll' && action.horizontalAmount !== undefined
+          ? { ...event, axis: 'horizontal' as const, amount: action.horizontalAmount } : undefined
+      if (second) {
+        try {
+          // The first dispatch consumed the token. Only finish this gesture on the same live target.
+          signal.throwIfAborted()
+          await this.revalidate(snapshot, signal)
+          signal.throwIfAborted()
+          this.writable()
+          await this.desktop.pointer(second, snapshot.frame, signal)
+        } catch (cause) {
+          throw new Error(`1 ${action.kind} step acknowledged. Observe again and do not replay. ${String(cause)}`, { cause })
+        }
+      }
     }
     return { dispatched: true, windowId: snapshot.frame.window.id, instruction: 'Observe application state before deciding whether the task succeeded.' }
   }
@@ -337,9 +360,16 @@ export class DesktopBackend {
    * @param signal - invocation cancellation.
    * @returns semantic node paths, actions and a scoped snapshot id.
    */
-  async tree(windowId: number, owner: object | undefined, signal: AbortSignal) {
-    const target = await this.semanticTarget(windowId, signal)
-    const tree = Tree.parse(await this.desktop.tree({ ...this.accessibilityRequest(target), operation: 'tree' }, signal))
+  async tree(windowId: number, owner: object | undefined, signal: AbortSignal, options?: TreeOptions) {
+    const target = await this.semanticTarget(windowId, signal, options?.observed)
+    const request = this.accessibilityRequest(target)
+    if (options?.maxElements !== undefined) request.maxNodes = Math.min(request.maxNodes, options.maxElements)
+    if (options?.maxDepth !== undefined) request.maxDepth = Math.min(request.maxDepth, options.maxDepth)
+    const tree = Tree.parse(await this.desktop.tree({ ...request, operation: 'tree' }, signal))
+    if (options && JSON.stringify(await this.semanticTarget(windowId, signal)) !== JSON.stringify(target)) {
+      throw new Error('Window changed while reading the accessibility tree. Observe again.')
+    }
+    signal.throwIfAborted()
     const snapshotId = this.remember({ kind: 'tree', target, owner, expires: Date.now() + this.config.snapshotTtlMs, nodes: tree.nodes })
     return { snapshotId, windowId, ...tree }
   }
@@ -360,20 +390,34 @@ export class DesktopBackend {
     return tree
   }
 
-  /** Run a supplementary AT-SPI operation for one official CUA window target.
-   * @param windowId - shared window id, or undefined for a global AT-SPI operation.
-   * @param request - helper operation fields, such as set_value or select_text.
-   * @param signal - execution cancellation.
-   */
-  async accessibilityOperation(windowId: number | undefined, request: object, signal: AbortSignal) {
+  /** Resolve a node only from the owner's current, bounded tree. */
+  private async treeElement({ id, path, owner }: TreeRef, signal: AbortSignal) {
+    const snapshot = await this.current(id, owner, signal)
+    if (snapshot.kind !== 'tree') throw new Error('Accessibility actions require a tree snapshotId')
+    const node = snapshot.nodes.find(item => JSON.stringify(item.path) === JSON.stringify(path))
+    if (!node) throw new Error('Node/action was not advertised in this snapshot')
+    return { node, target: snapshot.target }
+  }
+
+  async elementActions(ref: TreeRef, signal: AbortSignal) {
+    return (await this.treeElement(ref, signal)).node.actions
+  }
+
+  /** Only standalone key/button events have no tree. Node writes consume the validated tree before dispatch. */
+  async accessibilityOperation(ref: TreeRef | undefined, request: { operation: string; [key: string]: unknown }, signal: AbortSignal) {
     this.writable()
     if (!this.config.accessibility) throw new Error('Accessibility is disabled in this deployment')
-    const target = windowId === undefined ? undefined : await this.semanticTarget(windowId, signal)
+    const edit = request.operation === 'set_value' || request.operation === 'select_text'
+    if (edit !== Boolean(ref) || (!edit && !['key_event', 'toggle_mouse'].includes(request.operation))) {
+      throw new Error('Invalid accessibility operation or missing tree snapshotId')
+    }
+    const element = ref && await this.treeElement(ref, signal)
     // Resolving a target may outlive an operator change to the volatile setting.
     signal.throwIfAborted()
     this.writable()
     this.snapshots.clear()
-    return this.desktop.tree(target ? { ...this.accessibilityRequest(target), ...request } : request, signal)
+    const command = element ? { ...request, ...this.accessibilityRequest(element.target), node: element.node } : request
+    return z.object({ dispatched: z.literal(true) }).parse(await this.desktop.tree(command, signal))
   }
 
   /** Activate only a node/action pair advertised by this Agent's prior tree.
@@ -384,18 +428,20 @@ export class DesktopBackend {
    * @param signal - invocation cancellation.
    * @returns application dispatch acknowledgement.
    */
-  async activate(id: z.infer<typeof SnapshotId>, path: number[], action: string, owner: object | undefined, signal: AbortSignal) {
+  async activate(id: z.infer<typeof SnapshotId>, path: number[], action: string | undefined, owner: object | undefined, signal: AbortSignal) {
     this.writable()
-    const snapshot = await this.current(id, owner, signal)
-    if (snapshot.kind !== 'tree') throw new Error('Accessibility actions require a tree snapshotId')
-    const node = snapshot.nodes.find(item => JSON.stringify(item.path) === JSON.stringify(path))
-    if (!node || !node.actions.includes(action)) throw new Error('Node/action was not advertised in this snapshot')
+    const { node, target } = await this.treeElement({ id, path, owner }, signal)
+    if (action === undefined && !node.actions.length) return { dispatched: false }
+    const selected = action ?? node.actions[0]!
+    if (!node.actions.includes(selected)) throw new Error('The node does not advertise that action')
+    signal.throwIfAborted()
     this.writable()
     this.snapshots.clear()
-    return z.object({ dispatched: z.literal(true) }).parse(await this.desktop.activate({ ...this.accessibilityRequest(snapshot.target), operation: 'act', node, action }, signal))
+    return z.object({ dispatched: z.literal(true) }).parse(await this.desktop.activate({ ...this.accessibilityRequest(target), operation: 'act', node, action: selected }, signal))
   }
 
   releaseOwner(owner: object) {
+    for (const [id, snapshot] of this.snapshots) if (snapshot.owner === owner) this.snapshots.delete(id)
     return this.desktop.releaseOwner?.(owner)
   }
 
@@ -411,14 +457,14 @@ export class DesktopBackend {
       maxTextLength: this.config.maxTextLength, timeoutMs }, AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])))
     return list.targets.map(({ pid, title }) => ({ pid, title, id: 2 ** 50 + targetId('atspi', JSON.stringify([pid, title])) }))
   }
-  private async semanticTarget(id: number, signal: AbortSignal): Promise<SemanticTarget> {
+  private async semanticTarget(id: number, signal: AbortSignal, observed?: DesktopState): Promise<SemanticTarget> {
     if (!this.config.accessibility) throw new Error('Accessibility is disabled in this deployment')
     if (this.independentAccessibility()) {
       const matches = (await this.accessibleTargets(signal)).filter(target => target.id === id)
       if (matches.length !== 1) throw new Error('Use an unambiguous ID from niri_observe.accessibilityTargets')
       return matches[0]!
     }
-    const frame = frameFor(await this.state(signal), id, 'output')
+    const frame = frameFor(observed ?? await this.state(signal), id, 'output')
     if (frame.window.pid === null || frame.window.title === null) throw new Error('AT-SPI requires a window PID and title')
     return { id, pid: frame.window.pid, title: frame.window.title, fingerprint: frame.fingerprint }
   }
@@ -435,11 +481,17 @@ export class DesktopBackend {
   private async current(id: z.infer<typeof SnapshotId>, owner: object | undefined, signal: AbortSignal): Promise<Snapshot> {
     const snapshot = this.snapshots.get(id)
     if (!snapshot || snapshot.owner !== owner || snapshot.expires <= Date.now()) throw new Error('Unknown, expired, consumed, or foreign snapshotId; observe again')
+    await this.revalidate(snapshot, signal)
+    signal.throwIfAborted()
+    if (this.snapshots.get(id) !== snapshot) throw new Error('Snapshot invalidated during validation. Observe again.')
+    return snapshot
+  }
+
+  private async revalidate(snapshot: Snapshot, signal: AbortSignal) {
     const changed = snapshot.kind === 'tree'
       ? JSON.stringify(await this.semanticTarget(snapshot.target.id, signal)) !== JSON.stringify(snapshot.target)
-      : frameFor(await this.state(signal, owner, snapshot.frame.window.id), snapshot.frame.window.id, snapshot.frame.area, snapshot.frame.region).fingerprint !== snapshot.frame.fingerprint
+      : frameFor(await this.state(signal, snapshot.owner, snapshot.frame.window.id), snapshot.frame.window.id, snapshot.frame.area, snapshot.frame.region).fingerprint !== snapshot.frame.fingerprint
     if (changed) throw new Error('Focus, identity or window geometry changed; observe again')
     if (snapshot.expires <= Date.now()) throw new Error('Snapshot expired during validation; observe again')
-    return snapshot
   }
 }

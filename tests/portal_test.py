@@ -44,6 +44,24 @@ def synthetic(fd, node, serial):
     if os.environ.get('DSH_TEST_FRACTIONAL_STREAM') == '1':
         return Gst.parse_bin_from_description('videotestsrc is-live=true pattern=black ! '
                                               'capsfilter caps="video/x-raw,width=2160,height=1440,framerate=5/1"', True)
+    if 'DSH_TEST_FRAME_MODE' in os.environ:
+        from gi.repository import GLib
+        from pathlib import Path
+        mode = Path(os.environ['DSH_TEST_FRAME_MODE'])
+        feed = Gst.ElementFactory.make('appsrc')
+        feed.set_property('format', Gst.Format.TIME)
+        feed.set_property('is-live', True)
+        feed.set_property('caps', Gst.Caps.from_string('video/x-raw,format=RGB,width=320,height=240,framerate=30/1'))
+        def push():
+            state = mode.read_text()
+            if state and state != 'idle':
+                frame = Gst.Buffer.new_wrapped(bytes(320*240*3))
+                frame.pts = {'live': feed.get_current_running_time(), 'old': 0,
+                             'missing': Gst.CLOCK_TIME_NONE, 'future': 3600*Gst.SECOND}[state]
+                return feed.emit('push-buffer', frame) == Gst.FlowReturn.OK
+            return True
+        GLib.timeout_add(20, push)
+        return feed
     source = Gst.ElementFactory.make('videotestsrc')
     source.set_property('is-live', True)
     return source
@@ -210,6 +228,7 @@ class PortalTests(unittest.TestCase):
         self.info['position'] = V('(ii)', (-160, 20))
         self.scripts = []
         self.unloaded = []
+        self.after_script = None
         self.workspace = dict(screens=[dict(name='Left', geometry=dict(x=-160, y=20, width=160, height=120), desktop=dict(id='1')),
                                        dict(name='Right', geometry=dict(x=0, y=0, width=160, height=120), desktop=dict(id='2'))],
                               currentDesktop=dict(id='2'), currentActivity='writing', cursorPos=dict(x=-145, y=40), activeId=WINDOW,
@@ -233,6 +252,8 @@ class PortalTests(unittest.TestCase):
             invocation.return_value(V('(i)', (37,)))
         elif method == 'unloadScript':
             self.unloaded.append(args.unpack()[0])
+            if self.after_script:
+                self.after_script()
             invocation.return_value(V('(b)', (True,)))
         elif method == 'run':
             try:
@@ -302,6 +323,161 @@ class PortalTests(unittest.TestCase):
         self.assertFalse(self.call('pointer', target=item, kind='click', x=15, y=15)['ok'])
         self.assertEqual(len(self.methods), sent)
         self.assertEqual(len(self.scripts), len(self.unloaded))
+
+    def controlled_kwin_stream(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        mode = Path(directory.name, 'mode')
+        mode.write_text('live')
+        self.launch('-c', SYNTHETIC, env={'DSH_TEST_FRAME_MODE': str(mode)})
+        self.assertTrue(self.call('open', input=True, kdeWindows=True)['ok'])
+        return mode
+
+    def test_kwin_focus_cannot_relabel_the_previous_monitor_sample(self):
+        self.kwin_service()
+        self.workspace['activeId'] = None
+        mode = self.controlled_kwin_stream()
+        mode.write_text('idle')
+        item, = self.call('status', windows=True)['result']['kwin']['windows']
+        self.assertTrue(self.call('focus', target=item)['ok'])
+        item, = self.call('status', windows=True)['result']['kwin']['windows']
+        self.assertTrue(item['active'])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, 'window.png')
+            result = self.call('capture', target=item, path=str(path), maxBytes=1000000,
+                               region=dict(x=10, y=10, width=80, height=60))
+            self.assertFalse(result['ok'])
+            self.assertIn('fresh', result['error'])
+            self.assertFalse(path.exists())
+            # A separate, explicit monitor request may still read the idle stream.
+            self.assertTrue(self.call('capture', path=str(Path(directory, 'monitor.png')), maxBytes=1000000)['ok'])
+
+    def test_kwin_rejects_late_undated_and_future_frames_then_recovers(self):
+        self.kwin_service()
+        mode = self.controlled_kwin_stream()
+        item, = self.call('status', windows=True)['result']['kwin']['windows']
+        request = dict(target=item, maxBytes=1000000, region=dict(x=10, y=10, width=80, height=60))
+        for state in ('old', 'missing', 'future'):
+            with self.subTest(state=state):
+                mode.write_text(state)
+                path = mode.with_name(state + '.png')
+                result = self.call('capture', path=str(path), **request)
+                self.assertFalse(result['ok'])
+                self.assertIn('fresh', result['error'])
+                self.assertFalse(path.exists())
+        mode.write_text('live')
+        path = mode.with_name('recovered.png')
+        self.assertTrue(self.call('capture', path=str(path), **request)['ok'])
+        self.assertTrue(path.exists())
+
+    def test_kwin_idle_frame_is_reusable_only_until_a_change_is_observed(self):
+        self.kwin_service()
+        mode = self.controlled_kwin_stream()
+        stack = self.workspace['stackingOrder']
+        item, = self.call('status', windows=True)['result']['kwin']['windows']
+
+        def capture(name):
+            return self.call('capture', target=item, path=str(mode.with_name(name)), maxBytes=1000000,
+                             region=dict(x=10, y=10, width=80, height=60))
+
+        self.assertTrue(capture('first.png')['ok'])
+        mode.write_text('idle')
+        self.assertTrue(capture('still.png')['ok'])
+        stack.append(dict(stack[0], internalId='00000000-0000-4000-8000-000000000002', normalWindow=False))
+        covered, = self.call('status', windows=True)['result']['kwin']['windows']
+        self.assertFalse(covered['clear'])
+        stack.pop()
+        self.assertEqual(self.call('status', windows=True)['result']['kwin']['windows'], [item])
+        self.assertFalse(capture('stale.png')['ok'])
+        self.assertFalse(mode.with_name('stale.png').exists())
+
+    def test_kwin_sticky_window_needs_a_new_frame_on_another_desktop(self):
+        self.kwin_service()
+        self.workspace['stackingOrder'][0]['desktops'] = []
+        mode = self.controlled_kwin_stream()
+        item, = self.call('status', windows=True)['result']['kwin']['windows']
+        request = dict(target=item, maxBytes=1000000, region=dict(x=10, y=10, width=80, height=60))
+        self.assertTrue(self.call('capture', path=str(mode.with_name('first.png')), **request)['ok'])
+        mode.write_text('idle')
+        self.workspace['screens'][0]['desktop'] = dict(id='2')
+        changed = self.call('status', windows=True)['result']['kwin']
+        self.assertEqual(changed['windows'], [item])
+        self.assertEqual(changed['desktop'], '2')
+        path = mode.with_name('stale.png')
+        self.assertFalse(self.call('capture', path=str(path), **request)['ok'])
+        self.assertFalse(path.exists())
+
+    def test_kwin_rechecks_the_target_after_waiting_for_a_new_sample(self):
+        self.kwin_service()
+        self.launch('-c', SYNTHETIC)
+        self.assertTrue(self.call('open', input=False, kdeWindows=True)['ok'])
+        item, = self.call('status', windows=True)['result']['kwin']['windows']
+        # The compositor changes focus just after the first check returns its report.
+        self.after_script = lambda: self.workspace.update(activeId=None)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, 'changed.png')
+            result = self.call('capture', target=item, path=str(path), maxBytes=1000000,
+                               region=dict(x=10, y=10, width=80, height=60))
+            self.assertFalse(result['ok'])
+            self.assertIn('target changed', result['error'])
+            self.assertFalse(path.exists())
+
+    def test_kwin_revocation_during_frame_wait_stops_before_output(self):
+        self.kwin_service()
+        mode = self.controlled_kwin_stream()
+        mode.write_text('idle')
+        item, = self.call('status', windows=True)['result']['kwin']['windows']
+
+        def revoke():
+            self.connection.emit_signal(None, self.session, SESSION, 'Closed', V('(a{sv})', ({},)))
+            self.connection.flush_sync(None)
+
+        timer = threading.Timer(0.15, revoke)
+        self.after_script = timer.start
+        path = mode.with_name('revoked.png')
+        try:
+            result = self.call('capture', target=item, path=str(path), maxBytes=1000000,
+                               region=dict(x=10, y=10, width=80, height=60))
+            self.assertFalse(result['ok'])
+            self.assertIn('session was closed', result['error'])
+            self.assertFalse(path.exists())
+            self.assertFalse(self.call('status')['result']['active'])
+        finally:
+            timer.cancel()
+            if timer.ident is not None:
+                timer.join(2)
+
+    def test_kwin_capture_exclusion_revokes_targets_but_keeps_occlusion(self):
+        self.kwin_service()
+        self.launch('-c', SYNTHETIC)
+        self.assertTrue(self.call('open', input=True, kdeWindows=True)['ok'])
+        stack = self.workspace['stackingOrder']
+        stack[0]['excludeFromCapture'] = False
+        item, = self.call('status', windows=True)['result']['kwin']['windows']
+        stack[0]['excludeFromCapture'] = True
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, 'blocked.png')
+            result = self.call('capture', target=item, path=str(path), maxBytes=1000000,
+                               region=dict(x=10, y=10, width=80, height=60))
+            self.assertFalse(result['ok'])
+            self.assertFalse(path.exists())
+        self.assertFalse(self.call('focus', target=item)['ok'])
+        self.assertFalse(self.call('pointer', target=item, kind='move', x=15, y=15)['ok'])
+        self.assertEqual(self.call('status', windows=True)['result']['kwin']['windows'], [])
+        # Keep excluded windows in the stacking calculation, including nested dialogs.
+        stack.append(dict(stack[0], internalId='00000000-0000-4000-8000-000000000002',
+                          excludeFromCapture=False, dialog=True, transientFor=dict(transientFor=stack[0])))
+        stack.insert(0, dict(stack[0], internalId='00000000-0000-4000-8000-000000000003', excludeFromCapture=False))
+        behind, = self.call('status', windows=True)['result']['kwin']['windows']
+        self.assertEqual(behind['uuid'], stack[0]['internalId'])
+        self.assertFalse(behind['clear'])
+        stack.pop(1)
+        behind, = self.call('status', windows=True)['result']['kwin']['windows']
+        self.assertFalse(behind['clear'])
+        stack.pop()
+        behind, = self.call('status', windows=True)['result']['kwin']['windows']
+        self.assertTrue(behind['clear'])
+        self.assertFalse(any(method.startswith('Notify') for _, method, _ in self.methods))
 
     def test_kwin_excludes_other_screens_desktops_activities_and_unsafe_rectangles(self):
         self.kwin_service()
@@ -484,6 +660,19 @@ class PortalTests(unittest.TestCase):
         self.assertEqual(self.methods[-1], (RD, 'NotifyPointerButton', (self.session, {}, 272, 0)))
         self.assertEqual(self.call('close'), dict(ok=True, result=dict(closed=True)))
         self.assertEqual(self.methods[-1], (SESSION, 'Close', ()))
+
+    def test_remote_click_hold_is_bounded_and_released(self):
+        self.launch('-c', SYNTHETIC)
+        self.assertTrue(self.call('open', input=True)['ok'])
+        call = dict(kind='click', x=10, y=10, button='middle')
+        for invalid in (-1, 5001, True, 1.5):
+            self.assertFalse(self.call('pointer', **call, holdMs=invalid)['ok'])
+        self.assertFalse(any(method.startswith('Notify') for _, method, _ in self.methods))
+        start = time.monotonic()
+        self.assertTrue(self.call('pointer', **call, holdMs=60)['ok'])
+        self.assertGreaterEqual(time.monotonic() - start, 0.055)
+        self.assertEqual([args[2:] for _, method, args in self.methods if method == 'NotifyPointerButton'],
+                         [(274, 1), (274, 0)])
 
     def test_scroll_compensates_kwin_fake_input_scale(self):
         self.kwin_info = 'KWin version: 6.8.4\nQt version: 6.8.4\n'

@@ -1,8 +1,30 @@
+# v0.19.0 · Linux 接入官方 CUA 持久程序
+
+在支持 CUA 预设的 DeepSeek Harness 上，每个 Agent 可以选择逐次调用 `cua`、使用 `cua_run_code` 跨调用复用应用和窗口对象，或不挂载官方桌面工具。
+
+- `legacyTools` 默认开启。确认预设可用后，可设为 `false` 并重启，一次关闭所有 `niri_*` 和 `computer_session_*` 工具。若要恢复专用工具，设回 `true` 并重启。`readOnly` 默认仍为 `true`。
+- 支持左键双击、0–5000 毫秒的单次按住时间，以及先纵后横的双轴滚动。第二步执行前检查身份、焦点、几何和只读状态。若第一步已确认而后续失败，请先观察，避免重复操作。
+- 窗口级 `getState` 现在返回当前窗口边界。同尺寸读树保留宿主的坐标映射，尺寸改变后应重新截图。控件写入、重读、过期或淘汰后应获取新树。详见 [CUA 使用说明](docs/cua.md)。
+- 从 0.17.0 升级还会获得可选的 KDE Plasma Wayland 窗口支持。`kdeWindows` 默认关闭。启用后须先通过门户选屏授权，窗口清单排除标记为禁止采集的目标及其临时子窗。首次裁剪或目标变化后需等待新帧。感谢 [zhdzh-good 在 PR #5 中的贡献](https://github.com/mutucun/dsh-Linux-Computer-Use/pull/5)。
+
+## 验证范围
+
+在 Arch Linux、DSH `0.4.1-alpha.1` 的隔离 niri 会话中，`screencopy` 和 `grim` 各通过 19 步专用工具、7 步官方程序、6 步图片回传与像素点击验收，合计 64/64 步。关闭专用工具后，两条路径均能通过 `cua_run_code` 操作 GTK 测试窗口。详见[验收记录](docs/testing.md#0190-隔离-niri-验收结果)。
+
+图片测试使用终端授权和本地 Tesseract OCR。Web 原生授权弹窗、外部视觉模型识别、应用特有的双击手势和 KDE Plasma 6 实机仍待验证。旧版宿主仅覆盖协议、对象 API 和注册路径。
+
+## 维护计划
+
+如果 DeepSeek Harness 官方发布 Linux 版 Computer Use 插件，本插件将不再维护。
+
+---
+
 # v0.18.0
 
 本版为 KDE Plasma Wayland 增加可选的 KWin 窗口支持，默认保持现有 portal 整屏行为。
 
 - 显式配置 `kdeWindows: true` 后，用户通过 portal 选定显示器并授权后，KWin 只提供当前桌面、完整位于该显示器内的窗口清单、焦点与光标位置。
+- 清单排除 KWin 标记为禁止采集的窗口与临时子窗，但仍把它们计入遮挡。首次窗口采集或观察到目标变化后，插件会等待新帧，等待时限为 1 秒。无法验证时间戳时停止裁剪，提示重新观察，不自动返回整屏。
 - 窗口级截图复用现有 PipeWire/GStreamer 流和区域裁剪；焦点切换与输入在派发前重新核对门户会话、所属 Agent、窗口几何、焦点、遮挡及所在桌面/显示器。遮挡、其他显示器/工作区、授权撤销或几何歧义时只保留共享显示器，不猜测窗口。
 - CUA 在获得授权后可列出并截图 KWin 窗口，截图 `pixelWidth`/`pixelHeight` 为实际 PNG 像素；`sendKeyEvent`/`toggleMouse` 因使用全局 AT-SPI 事件而在该模式拒绝。
 - 原始 KDE/KWin 实现与窗口枚举设计来自 [zhdzh-good 的 PR #5](https://github.com/mutucun/dsh-Linux-Computer-Use/pull/5)（原提交 `e7c429d`）。本版保留其贡献与署名，适配当前架构并补充测试与验收说明。

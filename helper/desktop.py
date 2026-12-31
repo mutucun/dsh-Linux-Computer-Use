@@ -90,6 +90,9 @@ def untransform(x, y, transform):
 
 def pointer(request, *, session=None):
     """Send one output-bound absolute pointer operation and an acknowledged release."""
+    hold = request.get('holdMs', 0)
+    if type(hold) is not int or not 0 <= hold <= 5000 or (hold and request['kind'] != 'click'):
+        raise ValueError('Invalid click holdMs')
     objects, outputs, sync = wayland_session() if session is None else session
     manager, version = objects["zwlr_virtual_pointer_manager_v1"]
     if version < 2:
@@ -122,6 +125,8 @@ def pointer(request, *, session=None):
             sync()
             if kind == "drag":
                 move(request["toX"], request["toY"])
+            elif hold:
+                time.sleep(hold / 1000)
         elif kind == "scroll":
             device.axis_source(0)
             device.axis(stamp(), 0 if request["axis"] == "vertical" else 1, request["amount"])

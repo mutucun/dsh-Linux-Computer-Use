@@ -270,6 +270,20 @@ it('drives the pointer with XTest button numbers', async () => {
   ])
 })
 
+it('releases a held X11 click on cancellation with a fresh cleanup signal', async () => {
+  const { commands, layer } = desktop()
+  const ctl = new AbortController()
+  const frame = frameFor(await layer.state(ctl.signal), 52428803)
+  commands.calls.length = 0
+  commands.onCommand = (argv, signal) => {
+    if (argv[1] === 'mousedown') ctl.abort()
+    if (argv[1] === 'mouseup') expect(signal.aborted).toBe(false)
+  }
+  await expect(layer.pointer({ kind: 'click', holdMs: 450, button: 'right', axis: 'vertical',
+    point: { x: 150, y: 260 } }, frame, ctl.signal)).rejects.toThrow()
+  expect(commands.calls.map(args => args.slice(1).join(' '))).toEqual(['mousemove --sync 150 260', 'mousedown 3', 'mouseup 3'])
+})
+
 it('converts scroll pixels into X11 wheel clicks', async () => {
   const { commands, layer } = desktop()
   const signal = new AbortController().signal

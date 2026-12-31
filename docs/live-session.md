@@ -4,6 +4,8 @@ v0.9.0 增加了一个插件级的 Skydive-style runtime。它把桌面截图和
 
 ## 工具
 
+以下工具要求 `legacyTools: true`（默认值）。设置为 `false` 后，包含 `computer_session_wait` 在内的实时会话工具都不注册。`cua_run_code` 的程序变量与实时桌面会话各自独立，详见 [CUA 使用说明](cua.md)。
+
 ```text
 computer_session_start(windowId, area, region?, trackChanges?)
   -> sessionId, frameId, snapshotId, image

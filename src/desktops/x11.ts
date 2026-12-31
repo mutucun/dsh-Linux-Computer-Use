@@ -2,6 +2,7 @@
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import type { Commands } from '../commands.ts'
 import type { Config } from '../config.ts'
@@ -274,16 +275,17 @@ export class X11Desktop implements Desktop {
     if (event.kind === 'drag' && !target) throw new Error('Drag requires a target point')
     await this.prepareInput(signal)
     await this.run(start, signal)
-    if (event.kind === 'click') {
+    if (event.kind === 'click' && !event.holdMs) {
       await this.run([this.config.xdotoolCommand, 'click', String(BUTTONS[event.button])], signal)
       return
     }
-    if (target) {
+    if (target || event.kind === 'click') {
       signal.throwIfAborted()
       const button = String(BUTTONS[event.button])
       try {
         await this.run([this.config.xdotoolCommand, 'mousedown', button], signal)
-        await this.run(target, signal)
+        if (target) await this.run(target, signal)
+        else await delay(event.holdMs, undefined, { signal })
       } finally {
         // Cancellation can arrive after XTest received the press but before xdotool exits.
         await this.run([this.config.xdotoolCommand, 'mouseup', button], AbortSignal.timeout(2000))

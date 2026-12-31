@@ -36,8 +36,11 @@ def read_json(path):
 
 
 def accepted(provider, outcome, final):
+    # Legacy reports only had the desktop-specific registration. CUA must report its observed backend.
+    registered = outcome.get('provider')
+    backend = outcome.get('backend', registered if registered != 'dsh-cua' else None)
     # One pointer click, one AT-SPI activation, one live-session click.
-    return (outcome.get('ok') is True and outcome.get('provider') == provider and
+    return (outcome.get('ok') is True and registered in (provider, 'dsh-cua') and backend == provider and
             final['text'] == '你好 sway' and final['count'] == 3)
 
 
